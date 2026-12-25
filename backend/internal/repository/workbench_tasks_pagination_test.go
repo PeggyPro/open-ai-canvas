@@ -41,6 +41,13 @@ func TestTasksWithWorkbenchKindPageExcludesActiveTasksAndCountsHistory(t *testin
 		InputJSON:     `{}`,
 		CreatedAt:     createdAt.Add(13 * time.Minute),
 	})
+	tasks[1].CreatedAt = tasks[2].CreatedAt
+	tasks[1].Status, tasks[1].Error = model.TaskStatusFailed, "generation failed"
+	tasks = append(tasks,
+		model.Task{ID: "replay", UserID: "user", Type: "canvas_audio", WorkbenchKind: "audio", Status: model.TaskStatusTextReplay},
+		model.Task{ID: "foreign", UserID: "other", Type: "canvas_audio", WorkbenchKind: "audio", Status: model.TaskStatusSucceeded},
+		model.Task{ID: "video", UserID: "user", Type: "canvas_video", WorkbenchKind: "audio", Status: model.TaskStatusSucceeded},
+	)
 	if err := db.Create(&tasks).Error; err != nil {
 		t.Fatal(err)
 	}
@@ -68,5 +75,8 @@ func TestTasksWithWorkbenchKindPageExcludesActiveTasksAndCountsHistory(t *testin
 	}
 	if secondTotal != total || len(second) != 2 {
 		t.Fatalf("second page = %d tasks, total %d; want 2 tasks and total %d", len(second), secondTotal, total)
+	}
+	if first[9].ID != "audio-02" || second[0].ID != "audio-01" || second[0].Error != "generation failed" {
+		t.Fatalf("page boundary: %s / %s, error=%q", first[9].ID, second[0].ID, second[0].Error)
 	}
 }

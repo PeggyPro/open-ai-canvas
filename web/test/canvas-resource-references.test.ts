@@ -248,6 +248,7 @@ describe("canvas resource mention slots", () => {
         const [reference] = buildNodeMentionReferences(target, [image, target], [connection(image.id, target.id)]);
 
         expect(reference.label).toBe("图片1");
+        expect(reference.displayLabel).toBe("image-a");
         expect(canvasResourceMentionToken(reference)).toBe("@图片1");
         expect(canvasResourceMentionToken(reference)).not.toContain(image.id);
     });
@@ -439,5 +440,21 @@ describe("replace canvas reference mentions", () => {
         const prompt = "@图片1 的画风结合 @画册 的色调";
         const replaced = replaceCanvasReferenceMentions(prompt, oldRef, "图片2", "新封面");
         expect(replaced).toBe("@图片2 的画风结合 @新封面 的色调");
+    });
+});
+
+describe("pending generation references", () => {
+    test("引用方参考架显示未生成与生成中，生成输入不包含它们", () => {
+        const ungenerated = { ...imageNode("empty"), metadata: { status: "idle" as const } };
+        const generating = { ...imageNode("loading"), metadata: { status: "loading" as const } };
+        const target = videoNode("target");
+        const nodes = [ungenerated, generating, target];
+        const connections = [connection("empty", "target"), connection("loading", "target")];
+        const references = buildNodeMentionReferences(target, nodes, connections);
+        expect(references.map((item) => [item.nodeId, item.generationState])).toEqual([
+            ["empty", "ungenerated"],
+            ["loading", "generating"],
+        ]);
+        expect(buildNodeGenerationInputs("target", nodes, connections)).toEqual([]);
     });
 });

@@ -239,23 +239,33 @@ func TestLatestProviderRequestIDsForTasksReturnsNewestPerTask(t *testing.T) {
 	}
 	base := time.Now().Add(-time.Hour)
 	for _, log := range []model.ApiCallLog{
-		{ID: "old-task-1", TaskID: "task-1", ProviderRequestID: "provider-old", CreatedAt: base},
-		{ID: "new-task-1", TaskID: "task-1", ProviderRequestID: "provider-new", CreatedAt: base.Add(2 * time.Minute)},
-		{ID: "task-2", TaskID: "task-2", ProviderRequestID: "provider-2", CreatedAt: base.Add(time.Minute)},
-		{ID: "empty", TaskID: "task-3", ProviderRequestID: "", CreatedAt: base.Add(3 * time.Minute)},
+		{ID: "old-task-1", TaskID: "task-1", RequestKind: "create", ProviderRequestID: "provider-old", CreatedAt: base},
+		{ID: "new-task-1", TaskID: "task-1", RequestKind: "create", ProviderRequestID: "provider-new", CreatedAt: base.Add(2 * time.Minute)},
+		{ID: "task-2", TaskID: "task-2", RequestKind: "create", ProviderRequestID: "provider-2", CreatedAt: base.Add(time.Minute)},
+		{ID: "empty", TaskID: "task-3", RequestKind: "create", CreatedAt: base},
+		{ID: "poll", TaskID: "task-1", RequestKind: "poll", ProviderRequestID: "trace", CreatedAt: base.Add(3 * time.Minute)},
+		{ID: "upload", TaskID: "task-3", RequestKind: "upload", ProviderRequestID: "asset", CreatedAt: base.Add(time.Minute)},
+		{ID: "audio-upload", TaskID: "task-3", Capability: "audio", Path: "/Upload/file", RequestKind: "create", ProviderRequestID: "asset", CreatedAt: base},
+		{ID: "audio-create", TaskID: "task-4", Capability: "audio", RequestKind: "create", ProviderRequestID: "generation", CreatedAt: base},
+		{ID: "audio-poll", TaskID: "task-4", Capability: "audio", RequestKind: "poll", ProviderRequestID: "trace", CreatedAt: base.Add(time.Minute)},
+		{ID: "audio-legacy", TaskID: "task-5", Capability: "audio", RequestKind: "poll", ProviderRequestID: "poll-only", CreatedAt: base},
+		{ID: "video-poll", TaskID: "task-6", Capability: "video", RequestKind: "poll", ProviderRequestID: "trace", CreatedAt: base},
 	} {
 		if err := db.Create(&log).Error; err != nil {
 			t.Fatal(err)
 		}
 	}
-	ids, err := New(db).LatestProviderRequestIDsForTasks([]string{"task-1", "task-2", "task-3"})
+	ids, err := New(db).LatestProviderRequestIDsForTasks([]string{"task-1", "task-2", "task-3", "task-4", "task-5", "task-6"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if ids["task-1"] != "provider-new" || ids["task-2"] != "provider-2" {
+	if ids["task-1"] != "provider-new" || ids["task-2"] != "provider-2" || ids["task-4"] != "generation" || ids["task-5"] != "poll-only" || len(ids) != 4 {
 		t.Fatalf("unexpected provider IDs: %#v", ids)
 	}
 	if _, ok := ids["task-3"]; ok {
 		t.Fatalf("empty provider ID should be omitted: %#v", ids)
+	}
+	if id, err := New(db).LatestProviderRequestIDForTask("task-1"); err != nil || id != ids["task-1"] {
+		t.Fatalf("single recovery ID = %q, err=%v", id, err)
 	}
 }

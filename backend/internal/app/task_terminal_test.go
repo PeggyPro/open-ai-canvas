@@ -343,6 +343,31 @@ func TestTaskTerminalCoordinatorDoesNotGrantFreeRetryForAudioUserError(t *testin
 	}
 }
 
+func TestAudioCancellationUsesOriginalSubmissionEvidence(t *testing.T) {
+	for _, test := range []struct {
+		name, requestID, outcome string
+		release, uncertain       int
+	}{
+		{name: "before create", outcome: "not_submitted", release: 1},
+		{name: "before poll after acceptance", requestID: "accepted-1", outcome: "accepted", uncertain: 1},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			task := &model.Task{ID: "task", Type: "canvas_audio", BillingOrderID: "order", Status: model.TaskStatusRunning, ProviderRequestID: test.requestID}
+			billing := &taskTerminalBillingStub{}
+			coordinator := newTaskTerminalCoordinatorForTest(&taskTerminalRepositoryStub{task: task}, billing, &taskTerminalReplayStub{}, &taskTerminalLoggerStub{}, &taskTerminalOutputStub{})
+			if err := coordinator.handleExecutionFailure(task, providerRequestNotStartedError{Err: context.Canceled}, false, true); err != nil {
+				t.Fatal(err)
+			}
+			if task.Status != model.TaskStatusCancelled || task.Diagnostic == nil || task.Diagnostic.SubmissionOutcome != test.outcome {
+				t.Fatalf("unexpected cancellation: status=%s diagnostic=%+v", task.Status, task.Diagnostic)
+			}
+			if len(billing.release) != test.release || len(billing.uncertain) != test.uncertain || billing.settleCalls != 0 || len(billing.refund) != 0 {
+				t.Fatalf("unexpected cancellation billing: %+v", billing)
+			}
+		})
+	}
+}
+
 func TestAudioPreRequestFailureReleasesReservationAndAllowsPlatformRetry(t *testing.T) {
 	task := &model.Task{
 		ID: "audio-task", UserID: "user-1", Type: "canvas_audio", WorkbenchKind: model.WorkbenchKindAudio,

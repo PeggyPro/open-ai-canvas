@@ -4,13 +4,13 @@ import { buildNodeGenerationInputs, type NodeGenerationInput } from "@/component
 import { isFrameNode } from "@/lib/canvas/canvas-frame";
 import { sameNodeSemanticData } from "@/lib/canvas/canvas-project-domain";
 import { canvasNodeRenderBudget, canvasNodeRenderPadding, CANVAS_MAX_RENDERED_CONNECTIONS } from "@/lib/canvas/canvas-render-budget";
-import { buildCanvasNodeMentionReferenceMap, buildCanvasResourceReferences, buildToolMentionReference, parseToolMentionTokens, type CanvasResourceReference } from "@/lib/canvas/canvas-resource-references";
+import { buildCanvasNodeMentionReferenceMap, buildCanvasResourceInputResolver, buildCanvasResourceReferences, buildToolMentionReference, parseToolMentionTokens, type CanvasResourceReference } from "@/lib/canvas/canvas-resource-references";
 import { reuseCanvasReferenceListMap, reuseCanvasReferenceMap } from "@/lib/canvas/canvas-reference-stability";
 import { buildSkillMentionReferences } from "@/lib/canvas/canvas-skill-mentions";
 import { buildCanvasConnectionIndex, type CanvasIndexedConnection } from "@/lib/canvas/canvas-connection-index";
 import { retainCanvasLayoutNodes } from "@/lib/canvas/canvas-layout-snapshot";
-import { buildCanvasSpatialIndex, canvasNodeBounds, type CanvasSpatialIndex } from "@/lib/canvas/canvas-spatial-index";
-import { canvasOverviewMode, resolveCanvasNodeLOD, type CanvasNodeRenderLOD } from "@/lib/canvas/canvas-node-lod";
+import { buildCanvasSpatialIndex, canvasNodeBounds, type CanvasSpatialBounds, type CanvasSpatialIndex } from "@/lib/canvas/canvas-spatial-index";
+import { canvasOverviewMode, compactCanvasImage, resolveCanvasNodeLOD, type CanvasNodeRenderLOD } from "@/lib/canvas/canvas-node-lod";
 import { nodeGenerationPrompt } from "@/lib/canvas/generation-contract";
 import { intersectsCanvasBounds, selectCanvasVisibleNodes } from "@/lib/canvas/canvas-node-visibility";
 import type { Skill } from "@/services/api/skills";
@@ -27,7 +27,6 @@ type UseCanvasRenderModelOptions = {
     viewport: ViewportTransform;
     viewportSize: { width: number; height: number };
     selectedNodeIds: Set<string>;
-    hoveredNodeId: string | null;
     dragPreview: DragPreview;
     collapsingBatchIds: Set<string>;
     addedSkills: Skill[];
@@ -57,7 +56,6 @@ export function useCanvasRenderModel({
     viewport,
     viewportSize,
     selectedNodeIds,
-    hoveredNodeId,
     dragPreview,
     collapsingBatchIds,
     addedSkills,
@@ -103,9 +101,7 @@ export function useCanvasRenderModel({
 
             if (rootId && collapsingBatchIds.has(rootId)) renderHiddenNodeIds.delete(node.id);
             if (rootId) batchChildNodes.push(node);
-            const childIndex = root?.metadata?.isBatchRoot
-                ? batchChildIndexByRootId.get(root.id) || new Map((root.metadata.batchChildIds || []).map((childId, index) => [childId, index]))
-                : undefined;
+            const childIndex = root?.metadata?.isBatchRoot ? batchChildIndexByRootId.get(root.id) || new Map((root.metadata.batchChildIds || []).map((childId, index) => [childId, index])) : undefined;
             if (root?.metadata?.isBatchRoot && childIndex && !batchChildIndexByRootId.has(root.id)) batchChildIndexByRootId.set(root.id, childIndex);
             if (root && childIndex?.has(node.id)) batchChildCountById.set(root.id, (batchChildCountById.get(root.id) || 0) + 1);
             const parent = node.parentId ? nodeById.get(node.parentId) : undefined;
@@ -202,7 +198,9 @@ export function useCanvasRenderModel({
     // 这里的派生数据按候选集一次算好，挂载进度不再逐帧重渲染整页并重建引用映射。
     const overviewRef = useRef(false);
     const overview = canvasOverviewMode(viewport.k, overviewRef.current);
-    useEffect(() => { overviewRef.current = overview; }, [overview]);
+    useEffect(() => {
+        overviewRef.current = overview;
+    }, [overview]);
     const nodeRenderLODById = useMemo(() => {
         const result = new Map<string, CanvasNodeRenderLOD>();
         for (const node of candidateNodes) {
@@ -210,10 +208,10 @@ export function useCanvasRenderModel({
             const editing = selectedNodeIds.size === 1 && selectedNodeIds.has(node.id);
             const inView = intersectsCanvasBounds(canvasNodeBounds(node), renderBounds.view);
             const inEntry = intersectsCanvasBounds(canvasNodeBounds(node), renderBounds.enter);
-            result.set(node.id, resolveCanvasNodeLOD(overview, inView, inEntry, editing));
+            result.set(node.id, resolveCanvasNodeLOD(overview || compactCanvasImage(node, viewport.k), inView, inEntry, editing));
         }
         return result;
-    }, [overview, selectedNodeIds, renderBounds.enter, renderBounds.view, candidateNodes]);
+    }, [overview, viewport.k, selectedNodeIds, renderBounds.enter, renderBounds.view, candidateNodes]);
     useEffect(() => {
         renderedNodeIdsRef.current = new Set(candidateNodes.map((node) => node.id));
     }, [candidateNodes]);
@@ -227,8 +225,8 @@ export function useCanvasRenderModel({
         return semanticNodesRef.current;
     }, [nodes]);
 
-    const selectedNodeIdForToolbar = selectedNodeIds.size === 1 ? [...selectedNodeIds][0] : null;
-    const toolbarCandidate = selectedNodeIdForToolbar ? nodeById.get(selectedNodeIdForToolbar) || null : null;
+    const activeNodeId = selectedNodeIds.size === 1 ? [...selectedNodeIds][0] : null;
+    const toolbarCandidate = activeNodeId ? nodeById.get(activeNodeId) || null : null;
     const toolbarNode = isFrameNode(toolbarCandidate) ? null : toolbarCandidate;
     const infoNode = infoNodeId ? nodeById.get(infoNodeId) || null : null;
     const cropNode = cropNodeId ? nodeById.get(cropNodeId) || null : null;
@@ -243,9 +241,6 @@ export function useCanvasRenderModel({
     const emotionNode = emotionNodeId ? nodeById.get(emotionNodeId) || null : null;
     const previewNode = previewNodeId ? nodeById.get(previewNodeId) || null : null;
     const contextMenuNode = contextMenu?.type === "node" ? nodeById.get(contextMenu.nodeId) || null : null;
-    // Hover only drives transient affordances (toolbar/handles). Selection is
-    // the explicit focus action that raises a node and highlights its graph.
-    const activeNodeId = selectedNodeIds.size === 1 ? Array.from(selectedNodeIds)[0] : null;
 
     const selectedNodeBounds = useMemo(() => {
         if (selectedNodeIds.size < 2) return null;
@@ -307,6 +302,34 @@ export function useCanvasRenderModel({
         });
     }, [connectionSpatialIndex, dragPreview, nodeById, renderBounds]);
 
+    const queryGesturePreview = useMemo(() => {
+        const mountedEdges = new Set(displayConnections.map(({ connection }) => connection.id));
+        const coveredIds = new Set(renderHiddenNodeIds);
+        for (const [id, lod] of nodeRenderLODById) if (lod !== "shell") coveredIds.add(id);
+        return (view: CanvasSpatialBounds, bounds: CanvasSpatialBounds, scale: number) => {
+            const previewNodes = selectCanvasVisibleNodes({
+                index: nodeSpatialIndex,
+                nodeById,
+                view,
+                enter: bounds,
+                retain: bounds,
+                hiddenIds: coveredIds,
+                retainedIds: forcedRenderNodeIds,
+                forcedIds: forcedRenderNodeIds,
+                budget: Math.max(0, canvasNodeRenderBudget(scale) - nodeRenderLODById.size),
+            });
+            const extraConnections = connectionSpatialIndex.index.query(bounds, CANVAS_MAX_RENDERED_CONNECTIONS).flatMap(({ connection, fromId, toId }) => {
+                if (mountedEdges.has(connection.id)) return [];
+                const from = nodeById.get(fromId);
+                const to = nodeById.get(toId);
+                return from && to ? [{ connection, from, to }] : [];
+            });
+            return { nodes: previewNodes, connections: extraConnections };
+        };
+    }, [displayConnections, connectionSpatialIndex, nodeSpatialIndex, nodeById, nodeRenderLODById, renderHiddenNodeIds, forcedRenderNodeIds]);
+
+    // 只在资源或连线变化时建一次索引，平移、框选和移动节点复用相同的输入顺序。
+    const resolveInputs = useMemo(() => buildCanvasResourceInputResolver(semanticNodes, connections), [semanticNodes, connections]);
     const configInputsById = useMemo(() => {
         const map = new Map<string, NodeGenerationInput[]>();
         const configNodeIds = new Set<string>();
@@ -317,9 +340,9 @@ export function useCanvasRenderModel({
             if (nodeById.get(nodeId)?.type === CanvasNodeType.Config) configNodeIds.add(nodeId);
         });
         if (dialogNodeId && nodeById.get(dialogNodeId)?.type === CanvasNodeType.Config) configNodeIds.add(dialogNodeId);
-        configNodeIds.forEach((nodeId) => map.set(nodeId, buildNodeGenerationInputs(nodeId, semanticNodes, connections)));
+        configNodeIds.forEach((nodeId) => map.set(nodeId, buildNodeGenerationInputs(nodeId, semanticNodes, connections, resolveInputs)));
         return map;
-    }, [connections, dialogNodeId, nodeById, selectedNodeIds, semanticNodes, candidateNodes]);
+    }, [connections, dialogNodeId, nodeById, selectedNodeIds, semanticNodes, candidateNodes, resolveInputs]);
     const activePrevisNode = useMemo(() => semanticNodes.find((node) => node.id === previsNodeId) || null, [previsNodeId, semanticNodes]);
     const activeStylePresetId = useMemo(() => semanticNodes.find((node) => node.metadata?.workflowKind === "styleboard")?.metadata?.stylePresetId, [semanticNodes]);
     const activeScriptNode = useMemo(() => semanticNodes.find((node) => node.id === scriptEditorNodeId && node.type === CanvasNodeType.Script) || null, [scriptEditorNodeId, semanticNodes]);
@@ -334,8 +357,8 @@ export function useCanvasRenderModel({
         return targetNodes;
     }, [activeNodeId, dialogNodeId, nodeById, candidateNodes]);
     const canvasResourceReferences = useMemo(
-        () => buildCanvasResourceReferences(semanticNodes, connections, dialogNodeId || activeNodeId, resourceReferenceTargetNodes),
-        [activeNodeId, connections, dialogNodeId, resourceReferenceTargetNodes, semanticNodes],
+        () => buildCanvasResourceReferences(semanticNodes, connections, dialogNodeId || activeNodeId, resourceReferenceTargetNodes, resolveInputs),
+        [activeNodeId, connections, dialogNodeId, resourceReferenceTargetNodes, semanticNodes, resolveInputs],
     );
     const resourceReferenceByNodeIdRef = useRef<ReadonlyMap<string, CanvasResourceReference>>(new Map());
     const resourceReferenceByNodeId = useMemo(() => {
@@ -364,7 +387,7 @@ export function useCanvasRenderModel({
     }, [semanticNodes]);
     const mentionReferencesByNodeIdRef = useRef<ReadonlyMap<string, CanvasResourceReference[]>>(new Map());
     const mentionReferencesByNodeId = useMemo(() => {
-        const map = buildCanvasNodeMentionReferenceMap(semanticNodes, connections, candidateNodes);
+        const map = buildCanvasNodeMentionReferenceMap(semanticNodes, connections, candidateNodes, resolveInputs);
         if (skillMentionReferences.length || toolMentionReferencesByNodeId.size) {
             map.forEach((references, nodeId) => {
                 const extras = [...skillMentionReferences, ...(toolMentionReferencesByNodeId.get(nodeId) ?? [])];
@@ -374,7 +397,7 @@ export function useCanvasRenderModel({
         const stable = reuseCanvasReferenceListMap(mentionReferencesByNodeIdRef.current, map);
         mentionReferencesByNodeIdRef.current = stable;
         return stable;
-    }, [connections, semanticNodes, skillMentionReferences, toolMentionReferencesByNodeId, candidateNodes]);
+    }, [connections, semanticNodes, skillMentionReferences, toolMentionReferencesByNodeId, candidateNodes, resolveInputs]);
 
     return {
         activePrevisNode,
@@ -394,6 +417,7 @@ export function useCanvasRenderModel({
         contextMenuNode,
         cropNode,
         displayConnections,
+        queryGesturePreview,
         frameChildrenById,
         imageAssets,
         infoNode,
@@ -418,4 +442,3 @@ export function useCanvasRenderModel({
         renderViewBounds: renderBounds.view,
     };
 }
-

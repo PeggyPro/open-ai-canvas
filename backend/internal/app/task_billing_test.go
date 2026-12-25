@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"yingce/backend/internal/model"
+	"yingce/backend/internal/protocol"
 )
 
 type taskBillingRepositoryStub struct {
@@ -94,14 +95,20 @@ func TestTaskBillingCoordinatorRetryEligibility(t *testing.T) {
 	tests := []struct {
 		name       string
 		orderID    string
+		taskType   string
+		workbench  string
 		order      *model.BillingOrder
 		orderErr   error
 		wantErr    bool
 		wantReview bool
 	}{
 		{name: "empty order", wantErr: false},
-		{name: "reserved order", orderID: "order-1", order: &model.BillingOrder{Status: model.BillingStatusReserved}, wantErr: true, wantReview: true},
-		{name: "running order", orderID: "order-1", order: &model.BillingOrder{Status: model.BillingStatusRunning}, wantErr: true, wantReview: true},
+		{name: "canvas audio reserved", orderID: "order-1", taskType: "canvas_audio", order: &model.BillingOrder{Status: model.BillingStatusReserved}, wantErr: true, wantReview: true},
+		{name: "workbench audio running", orderID: "order-1", workbench: model.WorkbenchKindAudio, order: &model.BillingOrder{Status: model.BillingStatusRunning}, wantErr: true, wantReview: true},
+		{name: "audio order without task kind", orderID: "order-1", order: &model.BillingOrder{Capability: "audio", Status: model.BillingStatusRunning}, wantErr: true, wantReview: true},
+		{name: "text reserved needs locked check", orderID: "order-1", taskType: "canvas_text", order: &model.BillingOrder{Status: model.BillingStatusReserved}},
+		{name: "image running needs locked check", orderID: "order-1", taskType: "canvas_image", order: &model.BillingOrder{Status: model.BillingStatusRunning}},
+		{name: "unrecognized order state", orderID: "order-1", order: &model.BillingOrder{}, wantErr: true, wantReview: true},
 		{name: "settled order", orderID: "order-1", order: &model.BillingOrder{Status: model.BillingStatusSettled}, wantErr: false},
 		{name: "released order", orderID: "order-1", order: &model.BillingOrder{Status: model.BillingStatusReleased}, wantErr: false},
 		{name: "refunded order", orderID: "order-1", order: &model.BillingOrder{Status: model.BillingStatusRefunded}, wantErr: false},
@@ -113,7 +120,7 @@ func TestTaskBillingCoordinatorRetryEligibility(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			billing := newTaskBillingCoordinator(&taskBillingRepositoryStub{order: tt.order, orderErr: tt.orderErr})
-			err := billing.CheckRetryEligibility(tt.orderID)
+			err := billing.CheckRetryEligibility(&model.Task{BillingOrderID: tt.orderID, Type: tt.taskType, WorkbenchKind: tt.workbench})
 			if (err != nil) != tt.wantErr {
 				t.Fatalf("CheckRetryEligibility() error = %v, wantErr %v", err, tt.wantErr)
 			}
@@ -177,6 +184,8 @@ func TestTaskBillingCoordinatorFailureReviewPolicy(t *testing.T) {
 		{name: "successful billable call", stub: taskBillingRepositoryStub{order: &model.BillingOrder{Status: model.BillingStatusRunning}, hasSuccessfulCall: true}, err: errors.New("provider rejected"), want: true},
 		{name: "normal failed call", stub: taskBillingRepositoryStub{order: &model.BillingOrder{Status: model.BillingStatusRunning}}, err: errors.New("provider rejected"), want: false},
 		{name: "billable call lookup error", stub: taskBillingRepositoryStub{order: &model.BillingOrder{Status: model.BillingStatusRunning}, callErr: errors.New("database unavailable")}, err: errors.New("provider rejected"), want: true},
+		{name: "explicit upstream failure mentioning timeout", stub: taskBillingRepositoryStub{order: &model.BillingOrder{Status: model.BillingStatusRunning}}, err: providerTaskTerminalError{TaskID: "provider-1", Status: protocol.StatusFailed, Message: "upstream generation timeout"}, want: false},
+		{name: "explicit upstream failure with successful billable call", stub: taskBillingRepositoryStub{order: &model.BillingOrder{Status: model.BillingStatusRunning}, hasSuccessfulCall: true}, err: providerTaskTerminalError{TaskID: "provider-1", Status: protocol.StatusFailed, Message: "upstream generation timeout"}, want: true},
 	}
 
 	for _, tt := range tests {

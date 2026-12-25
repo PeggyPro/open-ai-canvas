@@ -13,10 +13,12 @@ import (
 
 	"yingce/backend/internal/auth"
 	"yingce/backend/internal/canvas"
+	"yingce/backend/internal/inspirations"
 	"yingce/backend/internal/kernel"
 	"yingce/backend/internal/model"
 	"yingce/backend/internal/payment"
 	"yingce/backend/internal/platform"
+	"yingce/backend/internal/poselibrary"
 	"yingce/backend/internal/prompts"
 	"yingce/backend/internal/providercatalog"
 	"yingce/backend/internal/repository"
@@ -35,6 +37,7 @@ type Service struct {
 	registrationMu           sync.Mutex
 	emailCodeMu              sync.Mutex
 	redeemBatchMu            sync.Mutex
+	billingAutoRefund        billingAutoRefundScan
 	storageMu                sync.Mutex
 	storageTestMu            sync.Mutex
 	workerRuntimeMu          sync.Mutex
@@ -47,7 +50,7 @@ type Service struct {
 	activeStorageTests       map[string]bool
 	characterTaskMu          sync.Mutex
 	activeCancels            map[string]context.CancelFunc
-	pendingStorage           map[string]int64
+	taskStorageUsageCache    map[string]taskStorageUsageEntry
 	storageStatusMu          sync.Mutex
 	storageStatusCache       map[string]storageStatusEntry
 	coordinator              *platform.Coordinator
@@ -71,6 +74,7 @@ type Service struct {
 	routeHealthMu            sync.Mutex
 	routeHealthBlocked       map[string]time.Time
 	workers                  *platform.Worker
+	resourceThumbnails       resourceThumbnailWorker
 	updateManager            UpdateManager
 	readCachesOnce           sync.Once
 	concurrencyReadCache     *platform.BoundedReadCache[string, platform.RuntimeTaskPolicy]
@@ -86,7 +90,10 @@ type Service struct {
 	sms                      *sms.Service
 	canvas                   *canvas.Service
 	canvasRealtime           *canvas.RealtimeHub
+	bridge                   *bridgeHub
 	workbench                *workbench.Service
+	poseLibrary              *poselibrary.Service
+	inspirationFeed          *inspirations.Service
 	piRunnerMu               sync.Mutex
 	piRunnerWg               sync.WaitGroup
 	piRunners                map[string]context.CancelFunc
@@ -103,20 +110,23 @@ type Service struct {
 	approvedMediaWg          sync.WaitGroup
 	approvedMediaWaiters     map[string]context.CancelFunc
 	approvedMediaClosed      bool
+	approvalFollowUpMu       sync.Mutex
+	approvalFollowUpWg       sync.WaitGroup
+	approvalFollowUps        map[string]struct{} // 正在执行批准后收尾的审批（runID:approvalID），见 cloud_agent_approval_followup.go
+	approvalFollowUpClosed   bool
 	providerCatalogOnce      sync.Once
 	providerCatalog          *providercatalog.Source
-	creditPolicyMu           sync.RWMutex
-	creditPolicyCache        *CreditPolicy
-	creditPolicyAt           time.Time
 	userGroups               userGroupState
 	modelAvailabilityMu      sync.RWMutex
-	modelAvailabilityCache   map[publicModelAvailabilityKey]*PublicModelAvailability
-	modelAvailabilityAt      time.Time
+	modelAvailabilityCache   *publicModelAvailabilitySnapshot
 	adminModelHealthMu       sync.Mutex
 	adminModelHealthCache    *AdminChannelModelHealthReport
 	// dramaTaskHook 只在测试中替换短剧调度的任务提交，生产路径始终走 CreateTask 准入。
-	dramaTailFrameHook func(userID, resourceID string) (string, error)
+	dramaTailFrameHook func(userID, resourceID string, contentDurationMs int64) (string, error)
 	dramaTaskHook      func(userID string, req CreateTaskRequest, timeline *renderProject) (*model.Task, error)
+	// dramaTails 跟踪调度循环之外的尾帧抽取；dramaBackgroundRunner 为空时用后台 worker，测试替换为同步执行。
+	dramaTails            dramaTailWorker
+	dramaBackgroundRunner func(fn func()) bool
 }
 
 const taskWorkerConcurrency = 3
@@ -126,19 +136,20 @@ type CreateTaskRequest struct {
 	creationPrepare *creationTaskPreparation
 	admission       *taskAdmission
 	workbenchKind   string
-	// callerHoldsStorageMu 只给已经持有 Service.storageMu 的内部调用设置。
-	// 文件容量检查不能再锁一次，否则审批改参数会自锁。
-	callerHoldsStorageMu bool
-	ProjectID            string         `json:"projectId"`
-	Type                 string         `json:"type"`
-	Operation            string         `json:"operation"`
-	Prompt               string         `json:"prompt"`
-	Provider             string         `json:"provider"`
-	Model                string         `json:"model"`
-	LogicalModelID       string         `json:"logicalModelId"`
-	Input                map[string]any `json:"input"`
-	TraceID              string         `json:"-"`
-	RequestID            string         `json:"-"`
+	// 审批改参已持有 storageMu，容量校验必须复用同一写事务。
+	approvalTx            *repository.Repository
+	ProjectID             string         `json:"projectId"`
+	Type                  string         `json:"type"`
+	Operation             string         `json:"operation"`
+	Prompt                string         `json:"prompt"`
+	Provider              string         `json:"provider"`
+	Model                 string         `json:"model"`
+	LogicalModelID        string         `json:"logicalModelId"`
+	MaxChargeMicrocredits *int64         `json:"maxChargeMicrocredits,omitempty"`
+	IdempotencyKey        string         `json:"idempotencyKey,omitempty"`
+	Input                 map[string]any `json:"input"`
+	TraceID               string         `json:"-"`
+	RequestID             string         `json:"-"`
 }
 
 type TaskListOptions struct {
@@ -178,6 +189,8 @@ func newService(repo *repository.Repository, dataDir string) *Service {
 	service.canvas = canvas.New(service.repo, canvasHost{svc: service})
 	service.canvasRealtime = canvasRealtime
 	service.workbench = workbench.New(service.repo, workbenchAdminGate{svc: service}, workbenchAdminGate{svc: service})
+	service.poseLibrary = poselibrary.New(service.repo, service.dataDir, poseLibraryAdminGate{svc: service})
+	service.inspirationFeed = inspirations.New(service.repo, inspirationFeedAdminGate{svc: service}, service.inspirationFeedLock, service.runWorkerLoop)
 	service.platform = platform.New(service.repo, coordinator, platformHost{svc: service})
 	return service
 }
@@ -199,11 +212,19 @@ func (s *Service) StartWorker() {
 	s.taskWorker().start(ctx)
 	s.startResourceDeletionWorker(ctx)
 	s.startResourceOffloadWorker()
+	s.startResourceThumbnailWorker()
 	s.startSkillSyncWorker(ctx)
+	s.startEcommerceSkillSyncWorker(ctx)
 	s.startPaymentWorker(ctx)
 	s.startBillingAutoRefundWorker()
+	s.startArkPortraitWorker()
 	s.startDramaScheduler()
-	go s.syncAgentSessionLimit()
+	s.startInspirationFeedWorker()
+	s.startConsumptionReportWorker()
+	s.startFeishuFeedbackWorker()
+	s.startDatabaseBackupWorker()
+	s.startBridgeWorker(ctx)
+	s.runWorkerTask(s.syncAgentSessionLimit)
 	s.runWorkerLoop(func(ctx context.Context) {
 		ticker := time.NewTicker(3 * time.Second)
 		defer ticker.Stop()
@@ -307,6 +328,9 @@ func (s *Service) TasksWithOptions(userID string, options TaskListOptions) ([]Ta
 func (s *Service) Task(userID string, id string) (*model.Task, error) {
 	task, err := s.repo.TaskForUser(userID, id)
 	if err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, kernel.WrapAppError(404, "任务不存在", err)
+		}
 		return nil, err
 	}
 	s.hydrateTaskProviderRequestID(task)
@@ -459,38 +483,8 @@ func (s *Service) cancelActiveTask(id string) {
 	}
 }
 
-func nodeOp(id string, nodeType string, title string, x int, y int, workflowKind string, content string) map[string]any {
-	return nodeOpWithMetadata(id, nodeType, title, x, y, map[string]any{"content": content, "workflowKind": workflowKind, "status": "idle"})
-}
-
-func nodeOpWithMetadata(id string, nodeType string, title string, x int, y int, metadata map[string]any) map[string]any {
-	return map[string]any{
-		"type":     "add_node",
-		"id":       id,
-		"nodeType": nodeType,
-		"title":    title,
-		"position": map[string]int{"x": x, "y": y},
-		"metadata": metadata,
-	}
-}
-
-func connectOp(from string, to string) map[string]any {
-	return map[string]any{"type": "connect_nodes", "fromNodeId": from, "toNodeId": to}
-}
-
 func ptr[T any](value T) *T {
 	return kernel.Ptr(value)
-}
-
-func shortTitle(value string, max int) string {
-	title := strings.TrimSpace(value)
-	if title == "" {
-		title = "影视分镜"
-	}
-	if len([]rune(title)) > max {
-		return string([]rune(title)[:max]) + "..."
-	}
-	return title
 }
 
 func defaultString(value string, fallback string) string {

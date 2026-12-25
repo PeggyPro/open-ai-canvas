@@ -50,14 +50,20 @@ func (e *taskRouteExecutor) execute(ctx context.Context, task *model.Task, attem
 		}
 		execution.result, execution.canvasOps, execution.err = e.port.processTask(withProviderSubmissionKey(ctx, attempt), *task)
 		if stateErr := e.port.refreshTaskProviderState(task); stateErr != nil {
-			// The provider call has already completed, but we cannot safely read
-			// the persisted request state. Surface it through the terminal path so
-			// billing stays in reconciliation instead of failing over or retrying
-			// as if the provider had definitely rejected the request.
-			providerSucceeded := execution.err == nil
-			execution.err = errors.Join(execution.err, stateErr)
-			execution.providerSucceeded = providerSucceeded
-			return execution, nil
+			if taskIsAudio(task, nil) {
+				// 音频已在出站边界扣费。保留成功或未出站的原始证据交给终态处理，
+				// 刷新失败本身既不能授权重派，也不能当成上游拒绝。
+				execution.providerSucceeded = execution.err == nil
+				execution.err = errors.Join(execution.err, stateErr)
+				return execution, nil
+			}
+			if execution.err != nil {
+				return execution, errors.Join(execution.err, stateErr)
+			}
+			// 上游已经成功返回结果。刷新任务状态失败不能让结果被丢弃，否则任务
+			// 仍停留在 running，租约过期后会被再次领取并重复调用上游。记录告警后
+			// 继续走结果落库（保存时仍由租约和状态条件保护）。
+			_ = e.port.log(task.UserID, task.ID, "warn", "刷新任务上游状态失败，继续保存生成结果", stateErr.Error())
 		}
 		var deliveryFailure *mediaRecoveryError
 		if errors.As(execution.err, &deliveryFailure) {

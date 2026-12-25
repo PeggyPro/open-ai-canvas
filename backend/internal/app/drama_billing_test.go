@@ -36,6 +36,7 @@ func TestDramaTaskCostFollowsBillingSettlement(t *testing.T) {
 		pending  bool
 	}{
 		{name: "free", want: 0},
+		{name: "released", order: &model.BillingOrder{AmountMicrocredits: 1_000_000, Status: model.BillingStatusReleased}, finished: recent, want: 0},
 		{name: "settled", order: &model.BillingOrder{AmountMicrocredits: 1_000_000, ActualAmountMicrocredits: 600_000, RefundedAmountMicrocredits: 400_000, Status: model.BillingStatusSettled}, finished: recent, want: 600_000},
 		{name: "refunded", order: &model.BillingOrder{AmountMicrocredits: 1_000_000, RefundedAmountMicrocredits: 1_000_000, Status: model.BillingStatusRefunded}, finished: recent, want: 0},
 		{name: "running", order: &model.BillingOrder{AmountMicrocredits: 1_000_000, Status: model.BillingStatusRunning}, finished: recent, pending: true},
@@ -120,4 +121,20 @@ func mustDramaProduction(t *testing.T, svc *Service, project string) *model.Dram
 		t.Fatal(err)
 	}
 	return p
+}
+
+func TestDramaDirectTextTaskRespectsProjectBudget(t *testing.T) {
+	svc, fake := newDramaTestService(t)
+	project := createTestDrama(t, svc, DramaReviewAuto).Project.ID
+	if err := svc.repo.UpdateDramaProduction(project, map[string]any{"budget_microcredits": 100}); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.ensureTaskProjectActive("usr-drama", project); err != nil {
+		t.Fatal(err)
+	}
+	seedDramaBillingOrder(t, fake.db, project, "prompt-rewrite-held", model.BillingOrder{AmountMicrocredits: 100, Status: model.BillingStatusRunning})
+	var appErr *AppError
+	if err := svc.ensureTaskProjectActive("usr-drama", project); !errors.As(err, &appErr) || appErr.Reason != ReasonDramaBudget {
+		t.Fatalf("direct task must honor budget: %v", err)
+	}
 }

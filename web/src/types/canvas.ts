@@ -22,6 +22,8 @@ export type ViewportTransform = {
     k: number;
 };
 
+export type CanvasFrameColor = "blue" | "green" | "violet" | "amber" | "rose" | "teal" | "slate";
+
 export enum CanvasNodeType {
     Image = "image",
     Text = "text",
@@ -32,12 +34,7 @@ export enum CanvasNodeType {
     Video = "video",
     Audio = "audio",
     Frame = "frame",
-    Markdown = "markdown",
-    Svg = "svg",
-    Html = "html",
     Panorama = "panorama",
-    Compare = "compare",
-    Chart = "chart",
     ColorGrade = "colorgrade",
     MediaConversion = "media-conversion",
     BatchTable = "batch-table",
@@ -65,7 +62,8 @@ export type CanvasGenerationBatchStatus = "queued" | "running" | "partial_failed
 export type CanvasGenerationBatchItemStatus = "waiting" | "submitting" | "queued" | "running" | "succeeded" | "failed" | "cancelled";
 export type CanvasImageGenerationType = "generation" | "edit";
 export type CanvasWorkflowKind = "free" | "script" | "story_input" | "character" | "scene" | "storyboard" | "shot" | "final" | "styleboard" | "reference_set" | "reference_video" | "action_board";
-export type CanvasVideoEditOperation = "text_to_video" | "image_to_video" | "reference_to_video" | "extend" | "inpaint" | "replace_element" | "camera_motion" | "style_transfer" | "audio_to_video" | "compare_versions" | "concat" | "enhance";
+export type CanvasVideoEditOperation = "text_to_video" | "image_to_video" | "reference_to_video" | "extend" | "inpaint" | "replace_element" | "camera_motion" | "style_transfer" | "audio_to_video" | "compare_versions" | "concat" | "enhance" | "depth";
+export type CanvasVideoReferenceMode = "text" | "all" | "frames";
 export type CanvasSkillCategory = "writing" | "storyboard" | "image" | "video" | "utility";
 export type CanvasSkillOutputMode = "text" | "json" | "image_prompt" | "workflow";
 export type StoryboardColumn =
@@ -129,6 +127,7 @@ export type StoryboardRow = {
     mustHave: string[];
     optionalDetails: string[];
     continuityOut: string;
+    continuityFromRowId?: string;
     negativePrompt: string;
     assetBindings: StoryboardAssetBinding[];
     /** 原视频拆解时的时间范围，用于自动抽取关键帧。 */
@@ -139,7 +138,7 @@ export type StoryboardRow = {
     videoNodeId?: string;
     status?: CanvasNodeStatus;
     errorDetails?: string;
-    /** 与该分镜行关联的预演台场景 ID。由 Agent 或用户创建预演后写入。 */
+    /** 与该分镜行关联的世界引擎场景 ID。由 Agent 或用户创建预演后写入。 */
     previsSceneId?: string;
     /** 最后一次生成白膜预演后的缩略图 URL，用于在分镜行内展示预览图。 */
     previsSnapshotUrl?: string;
@@ -258,7 +257,10 @@ export type CanvasMediaVersionMedia = Pick<
     "content" | "storageKey" | "previewContent" | "mimeType" | "bytes" | "durationMs" | "hasAudio" | "waveform" | "waveformVersion" | "naturalWidth" | "naturalHeight" | "videoPreview" | "imageRotation" | "assetId"
 >;
 
-export type CanvasMediaVersionGeneration = Pick<CanvasNodeMetadata, "prompt" | "model" | "producedModel" | "size" | "quality" | "seconds" | "references" | "taskId" | "taskDurationMs">;
+export type CanvasMediaVersionGeneration = Pick<CanvasNodeMetadata, "prompt" | "model" | "producedModel" | "size" | "quality" | "seconds" | "references" | "taskId" | "taskDurationMs"> & {
+    /** 仅记录已完成的版本。null 表示普通视频，缺失时可按原任务核实。 */
+    videoDraft?: { stage: "draft_ready"; sourceTaskId: string; resolution?: string } | { stage: "final_ready" } | null;
+};
 
 export type CanvasMediaVersion = {
     id: string;
@@ -278,6 +280,8 @@ export type CanvasDramaRef = {
     projectId: string;
     kind: "cast" | "segment" | "final";
     id: string;
+    /** 区分作品设定和段内参考图，使拖动到其他分组后仍能定位原设定。 */
+    castRole?: "setting" | "reference";
     episodeId?: string;
     segmentIndex?: number;
     /** 投送或最近一次同步时短剧侧的当前资源；短剧现状与它不同且与节点媒体也不同，说明短剧侧已更新。 */
@@ -288,6 +292,8 @@ export type CanvasNodeMetadata = {
     /** Credential-free editable generation contract; submitted recipes live with tasks. */
     generationSpec?: GenerationSpec;
     dramaRef?: CanvasDramaRef;
+    /** 段内图片的原始引用槽，精修换图或移出组后仍用于避免重复投送。 */
+    dramaSegmentImage?: { segmentId: string; slot: string };
     /** Namespaced extension ownership for nodes contributed by a unified plugin. */
     pluginId?: string;
     pluginNodeId?: string;
@@ -309,8 +315,20 @@ export type CanvasNodeMetadata = {
               nodeId: string;
               batchId: string;
               sourceType?: string;
+          }
+        | {
+              provider: "jimeng";
+              projectId: string;
+              nodeId: string;
+              /** 即梦侧的素材 ID。画布保存会把名为 resourceId 的字段当作影策资源校验，不能沿用那个名字。 */
+              mediaResourceId?: string;
+              batchId: string;
+              sourceType?: string;
+              /** 即梦临时媒体地址的过期时间；素材转存后不再依赖它。 */
+              expiresAt?: string;
           };
     content?: string;
+    officialAssetId?: string;
     previewContent?: string;
     /** Original file and immutable pixel-corrected variants; references share the current content/storageKey. */
     imageRotation?: {
@@ -327,6 +345,7 @@ export type CanvasNodeMetadata = {
         mimeType?: string;
     };
     richText?: Record<string, unknown>;
+    textFormat?: "plain" | "markdown";
     composerContent?: string;
     prompt?: string;
     /** 文本节点是否处于列表模式；用于触发多模态分析并创建多维表格。 */
@@ -337,6 +356,8 @@ export type CanvasNodeMetadata = {
     /** 浏览器文件上传，与模型生成任务状态独立。 */
     fileUpload?: "uploading" | "error";
     fileUploadProgress?: number;
+    /** Original local filename, including its extension; never a physical storage key. */
+    originalFileName?: string;
     locked?: boolean;
     errorDetails?: string;
     generationErrorCode?: string;
@@ -348,6 +369,15 @@ export type CanvasNodeMetadata = {
     generationType?: CanvasImageGenerationType;
     /** 选用模型：下一次生成将使用的模型，随提示词面板下拉变化。 */
     model?: string;
+    /** 当前视频节点的样片模式。 */
+    videoDraftMode?: boolean;
+    /** 样片到成片的节点级流程状态。 */
+    videoDraftStage?: "draft_generating" | "draft_ready" | "final_generating" | "final_ready";
+    /** 影策样片任务 ID，用于后续生成成片。 */
+    videoDraftSourceTaskId?: string;
+    videoDraftResolution?: string;
+    /** 正式版升级失败时保留样片并提示用户重试。 */
+    videoDraftError?: string;
     /** 产出模型：当前图片、视频或音频内容生成成功时冻结的模型身份。 */
     producedModel?: string;
     /** 本次生成已提交、尚未成功落盘的模型身份。失败或改下拉都不改产出模型。 */
@@ -371,6 +401,8 @@ export type CanvasNodeMetadata = {
     generateAudio?: string;
     watermark?: string;
     audioVoice?: string;
+    audioMode?: string;
+    audioVoiceBindings?: Array<{ characterNodeId: string; audioNodeId: string }>;
     audioFormat?: string;
     audioSpeed?: string;
     audioLanguage?: string;
@@ -397,6 +429,8 @@ export type CanvasNodeMetadata = {
     batchUsesReferenceImages?: boolean;
     primaryImageId?: string;
     imageBatchExpanded?: boolean;
+    /** 后台为当前模型开启原生分层后，一次提示词返回一组从底到顶的 PNG 图层。 */
+    layeredGeneration?: { enabled: boolean; layerCount: number; layerDescriptions?: string[] };
     /** 拆层请求身份与画布展开位置分离，恢复任务时沿用同一结果消费流程。 */
     layerDecomposition?: { sourceNodeId: string; canvas?: { width: number; height: number } };
     /** 一次拆分从视觉规划起计时；刷新不续发尚未提交的拆图请求。 */
@@ -457,6 +491,7 @@ export type CanvasNodeMetadata = {
     /** Whether the video file contains an audio track when this is known. */
     hasAudio?: boolean;
     assetId?: string;
+    assetVersionId?: string;
     assetTags?: string[];
     assetCategory?: AssetCategory;
     workflowKind?: CanvasWorkflowKind;
@@ -486,6 +521,11 @@ export type CanvasNodeMetadata = {
     characterVisualStatus?: string;
     characterVoiceStatus?: string;
     characterVoiceName?: string;
+    characterVoiceSampleResourceId?: string;
+    characterVoiceSampleUrl?: string;
+    sharedCharacter?: boolean;
+    selectedOutfitId?: string;
+    officialCharacterSnapshot?: import("@/services/api/official-assets").OfficialAssetReference["character"];
     characterVoiceProfile?: {
         name: string;
         provider: string;
@@ -541,7 +581,11 @@ export type CanvasNodeMetadata = {
         bitrateLevel?: "low" | "medium" | "high";
         bitrate?: number;
     };
+    /** 相对深度视频任务参数，供结果节点重试使用。 */
+    videoDepth?: { sourceNodeId: string; model: string };
     videoEditOperation?: CanvasVideoEditOperation;
+    videoReferenceMode?: CanvasVideoReferenceMode;
+    videoRemake?: boolean;
     arkPrivateAssetUpload?: string;
     videoCameraMoveId?: string;
     videoCameraMovePrompt?: string;
@@ -573,13 +617,13 @@ export type CanvasNodeMetadata = {
     skillId?: string;
     skillVersion?: number;
     skillSnapshot?: CanvasSkillSnapshot;
-    /** 图表节点的图形类型，缺省柱状图。落盘字段——新增扩展节点的自有字段都要在这里声明。 */
-    chartKind?: "bar" | "line";
     /** 调色节点的参数；缺省视为未调色。 */
     colorGrade?: CanvasColorGrade;
     mediaConversion?: MediaConversionNodeState;
     /** 用户手动拉伸过尺寸；图片按真实比例自动适配时避让它。 */
     manualSize?: boolean;
+    /** true 表示保留节点名称，false 表示由生成提示词自动命名。 */
+    manualTitle?: boolean;
     storyboard?: StoryboardData;
     storyboardShotDuration?: StoryboardShotDuration;
     storyboardShotCount?: StoryboardShotCount;
@@ -599,6 +643,8 @@ export type CanvasNodeMetadata = {
         collapsed: boolean;
         expandedWidth: number;
         expandedHeight: number;
+        /** 语义色名（如 Agent 搭看板时按幕着色），具体颜色由主题样式映射。 */
+        color?: CanvasFrameColor;
     };
     folder?: {
         style: CanvasFolderStyle;
@@ -610,6 +656,10 @@ export type CanvasNodeMetadata = {
         projectId?: string;
     };
     drawingId?: string;
+    /** 导入组的附属工程身份，撤销时只移除本组内容，素材记录独立保留。 */
+    transferGroup?: { nodeIds: string[]; sceneIds: string[]; clipIds: string[]; trackIds: string[]; createdTimeline?: boolean };
+    /** 导入副本的绘图快照随节点持久化，本机缓存缺失时仍可跨设备恢复。 */
+    drawingDocument?: import("@/lib/canvas/canvas-drawing-storage").CanvasDrawingSnapshot & { previewStorageKey?: string; generationRender?: { storageKey: string; pageId: string; width: number; height: number; mimeType: string; background: "white" } };
     drawingEngine?: "tldraw" | "excalidraw";
     drawingRevision?: number;
     drawingUpdatedAt?: string;

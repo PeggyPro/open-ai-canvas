@@ -1,6 +1,8 @@
 import { createClientUUID } from "@/lib/client-id";
 import { App, Button, Form, Input, InputNumber, Select, Switch, Upload } from "antd";
 import { AdminModal } from "@/pages/admin/ui/overlays";
+import { MediaParsePanel } from "./media-parse-panel";
+import { AdminFieldTag, AdminRecordCell } from "@/pages/admin/ui/record";
 import type { ColumnsType } from "antd/es/table";
 import { CloudUpload, Edit3, Plus, RefreshCw, Search, Trash2, Shapes } from "lucide-react";
 import { useCallback, useEffect, useMemo, useState } from "react";
@@ -212,6 +214,18 @@ function SlotEditor({
 }
 
 export default function WorkbenchToolsPage() {
+    const [showParser, setShowParser] = useState(false);
+    if (showParser) {
+        return (
+            <AdminPageFrame title="工作台工具 · 素材解析" description="管理解析服务、按次收费和支持的平台" scroll actions={<Button onClick={() => setShowParser(false)}>返回生成工具</Button>}>
+                <MediaParsePanel />
+            </AdminPageFrame>
+        );
+    }
+    return <GenerationTools onOpenParser={() => setShowParser(true)} />;
+}
+
+function GenerationTools({ onOpenParser }: { onOpenParser: () => void }) {
     const { message } = App.useApp();
     const [kind, setKind] = useState<WorkbenchKind>("image");
     const [tools, setTools] = useState<WorkbenchTool[]>([]);
@@ -349,14 +363,11 @@ export default function WorkbenchToolsPage() {
             render: (_, tool) => (
                 <div className="admin-workbench-tool-main">
                     <span className="admin-workbench-tool-icon">{tool.iconUrl ? <img src={tool.iconUrl} alt="" /> : <Shapes className="size-4" />}</span>
-                    <span>
-                        <strong>{tool.name}</strong>
-                        <small>{tool.subtitle || tool.description}</small>
-                    </span>
+                    <AdminRecordCell primary={tool.name} secondary={tool.subtitle || tool.description} />
                 </div>
             ),
         },
-        { title: "分类", dataIndex: "categoryId", width: 140, align: "center", render: workbenchCategoryLabel },
+        { title: "分类", dataIndex: "categoryId", width: 140, align: "center", render: (categoryId: string) => <AdminFieldTag>{workbenchCategoryLabel(categoryId)}</AdminFieldTag> },
         { title: "预设", dataIndex: "presets", width: 90, align: "center", render: (value: WorkbenchPromptPreset[]) => `${value.filter((item) => item.enabled).length} 项启用` },
         { title: "排序", dataIndex: "sortOrder", width: 80, align: "center" },
         {
@@ -389,9 +400,12 @@ export default function WorkbenchToolsPage() {
             description="管理生图与视频的工具、场景输入和示例素材"
             scroll
             actions={
-                <Button type="primary" icon={<Plus className="size-4" />} onClick={() => void openEditor()}>
-                    新建工具
-                </Button>
+                <div className="flex gap-2">
+                    <Button onClick={onOpenParser}>素材解析</Button>
+                    <Button type="primary" icon={<Plus className="size-4" />} onClick={() => void openEditor()}>
+                        新建工具
+                    </Button>
+                </div>
             }
         >
             <div className="admin-workbench-tools">
@@ -411,7 +425,7 @@ export default function WorkbenchToolsPage() {
                     </Button>
                 </div>
                 <AdminDataTable
-                    table={{ className: "app-data-table", rowKey: "id", loading, pagination: false, columns, dataSource: visibleTools, scroll: { x: 900 } }}
+                    table={{ className: "app-data-table", rowKey: "id", loading, pagination: false, columns, dataSource: visibleTools, tableLayout: "fixed", scroll: { x: 900 } }}
                     empty={<div className="admin-workbench-tools-empty">当前类型还没有工具，使用“新建工具”创建首个目录项。</div>}
                 />
             </div>

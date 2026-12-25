@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"os"
 	"os/exec"
@@ -53,10 +54,12 @@ func (r execRunner) Run(ctx context.Context, name string, args, environment []st
 }
 
 type persistedState struct {
-	LatestRelease   *Release  `json:"latestRelease,omitempty"`
-	LastBackup      *Backup   `json:"lastBackup,omitempty"`
-	RollbackVersion string    `json:"rollbackVersion,omitempty"`
-	Operation       Operation `json:"operation"`
+	Sources         Sources      `json:"sources"`
+	SourceProbe     *SourceProbe `json:"sourceProbe,omitempty"`
+	LatestRelease   *Release     `json:"latestRelease,omitempty"`
+	LastBackup      *Backup      `json:"lastBackup,omitempty"`
+	RollbackVersion string       `json:"rollbackVersion,omitempty"`
+	Operation       Operation    `json:"operation"`
 }
 
 type Manager struct {
@@ -65,6 +68,9 @@ type Manager struct {
 	runner     commandRunner
 	httpClient *http.Client
 	state      persistedState
+	// restartPending 表示已安排 Host Updater 自重启但进程仍在运行：此时新的操作会被
+	// systemd 的重启打断，必须按忙碌处理。
+	restartPending bool
 }
 
 func NewManager(config Config) (*Manager, error) {
@@ -108,7 +114,30 @@ func NewManager(config Config) (*Manager, error) {
 	if err := manager.loadState(); err != nil {
 		return nil, err
 	}
-	if manager.state.Operation.Phase.Active() {
+	if manager.state.Sources == (Sources{}) {
+		manager.state.Sources = Sources{GitHubSource: "direct", ImageSource: "ghcr"}
+	}
+	if err := manager.state.Sources.Validate(); err != nil {
+		return nil, fmt.Errorf("读取更新来源配置：%w", err)
+	}
+	if probe := manager.state.SourceProbe; probe != nil && probe.Status == "running" {
+		now := time.Now().UTC()
+		probe.Status, probe.FinishedAt = "failed", &now
+		for i := range probe.Checks {
+			if probe.Checks[i].Status == "pending" {
+				probe.Checks[i].Status, probe.Checks[i].Detail = "failed", "更新器已重启，请重新检测"
+			}
+		}
+		if err := manager.saveStateLocked(); err != nil {
+			return nil, err
+		}
+	}
+	if manager.state.Operation.Phase == PhaseChecking {
+		manager.state.Operation.Phase = PhaseIdle
+		manager.state.LatestRelease = nil
+		manager.appendLogLocked(PhaseIdle, "更新器已重启，请重新检查版本")
+		_ = manager.saveStateLocked()
+	} else if manager.state.Operation.Phase.Active() {
 		manager.state.Operation.Phase = PhaseManualIntervention
 		manager.state.Operation.Error = "更新器进程在操作期间退出，请检查容器与数据库状态后手动处理"
 		manager.appendLogLocked(PhaseManualIntervention, manager.state.Operation.Error)
@@ -125,18 +154,33 @@ func (m *Manager) Snapshot() Status {
 
 func (m *Manager) Check(ctx context.Context) (Status, error) {
 	m.mu.Lock()
-	if m.state.Operation.Phase.Active() {
+	// manual_intervention 是回滚失败或自更新失败留下的唯一提示，版本检查不能把它
+	// 覆盖成 checking/ready/no_update。
+	if m.state.Operation.Phase == PhaseManualIntervention {
 		status := m.snapshotLocked()
 		m.mu.Unlock()
-		return status, errors.New("更新操作正在进行，暂时不能检查新版本")
+		return status, ErrManualIntervention
 	}
+	if m.busyLocked() {
+		status := m.snapshotLocked()
+		m.mu.Unlock()
+		return status, ErrBusy
+	}
+	sources := m.state.Sources
+	previous := m.state
 	m.state.Operation.Phase = PhaseChecking
 	m.state.Operation.Error = ""
-	m.appendLogLocked(PhaseChecking, "正在读取 GitHub Release")
-	_ = m.saveStateLocked()
+	m.state.LatestRelease = nil
+	m.appendLogLocked(PhaseChecking, "正在读取 GitHub Release："+sources.description())
+	if err := m.saveStateLocked(); err != nil {
+		m.state = previous
+		status := m.snapshotLocked()
+		m.mu.Unlock()
+		return status, fmt.Errorf("保存版本检查任务：%w", err)
+	}
 	m.mu.Unlock()
 
-	release, err := m.latestRelease(ctx)
+	release, err := m.latestRelease(ctx, sources)
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if err != nil {
@@ -173,8 +217,8 @@ func (m *Manager) StartUpdate(targetVersion string) (Status, error) {
 	targetVersion = strings.TrimSpace(targetVersion)
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if m.state.Operation.Phase.Active() {
-		return m.snapshotLocked(), errors.New("已有更新操作正在进行")
+	if m.busyLocked() {
+		return m.snapshotLocked(), ErrBusy
 	}
 	if m.state.LatestRelease == nil || m.state.LatestRelease.Version != targetVersion {
 		return m.snapshotLocked(), errors.New("目标版本与最近一次检查结果不一致，请重新检查更新")
@@ -187,24 +231,30 @@ func (m *Manager) StartUpdate(targetVersion string) (Status, error) {
 		return m.snapshotLocked(), errors.New("目标版本必须高于当前版本")
 	}
 	now := time.Now().UTC()
+	sources := m.state.Sources
+	previous := m.state.Operation
 	m.state.Operation = Operation{
+		Sources:       &sources,
 		ID:            randomID(),
 		Phase:         PhasePreflight,
 		FromVersion:   current,
 		TargetVersion: targetVersion,
 		StartedAt:     &now,
-		Logs:          []LogEntry{{At: now, Phase: PhasePreflight, Message: "开始更新前检查"}},
+		Logs:          []LogEntry{{At: now, Phase: PhasePreflight, Message: "开始更新前检查，来源：" + sources.description()}},
 	}
-	_ = m.saveStateLocked()
-	go m.runUpdate(current, targetVersion)
+	if err := m.saveStateLocked(); err != nil {
+		m.state.Operation = previous
+		return m.snapshotLocked(), fmt.Errorf("保存更新任务：%w", err)
+	}
+	go m.runUpdate(current, targetVersion, sources)
 	return m.snapshotLocked(), nil
 }
 
 func (m *Manager) StartRollback(reason string) (Status, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if m.state.Operation.Phase.Active() {
-		return m.snapshotLocked(), errors.New("已有更新操作正在进行")
+	if m.busyLocked() {
+		return m.snapshotLocked(), ErrBusy
 	}
 	if m.state.RollbackVersion == "" || m.state.LastBackup == nil {
 		return m.snapshotLocked(), errors.New("没有可用的回退版本或已校验备份")
@@ -229,18 +279,18 @@ func (m *Manager) StartRollback(reason string) (Status, error) {
 	return m.snapshotLocked(), nil
 }
 
-func (m *Manager) runUpdate(fromVersion, targetVersion string) {
-	nextCompose, err := m.prepareTargetCompose(targetVersion)
+func (m *Manager) runUpdate(fromVersion, targetVersion string, sources Sources) {
+	nextCompose, err := m.prepareTargetCompose(targetVersion, sources)
 	if err != nil {
 		m.failWithoutRollback(PhaseFailed, err)
 		return
 	}
 	defer os.Remove(nextCompose)
-	if err := m.preflight(nextCompose, targetVersion); err != nil {
+	if err := m.preflight(nextCompose, targetVersion, sources); err != nil {
 		m.failWithoutRollback(PhaseFailed, err)
 		return
 	}
-	updaterBinary, err := m.prepareUpdaterBinary(targetVersion)
+	updaterBinary, err := m.prepareUpdaterBinary(targetVersion, sources)
 	if err != nil {
 		m.failWithoutRollback(PhaseFailed, err)
 		return
@@ -249,13 +299,13 @@ func (m *Manager) runUpdate(fromVersion, targetVersion string) {
 		defer os.Remove(updaterBinary)
 	}
 
-	m.setPhase(PhasePulling, "拉取目标版本镜像")
-	targetImages := immutableImageRefs(m.config.Repository, targetVersion)
+	m.setPhase(PhasePulling, "拉取目标版本镜像："+sources.description())
+	targetImages := sources.images(m.config.Repository, targetVersion)
 	if err := m.composeWithImages(nextCompose, targetVersion, targetImages, m.config.StepTimeout, nil, "pull", "backend", "web", "yingce-agent"); err != nil {
 		m.failWithoutRollback(PhaseFailed, err)
 		return
 	}
-	targetImages, err = m.verifyImages(targetVersion)
+	targetImages, err = m.verifyImages(targetImages)
 	if err != nil {
 		m.failWithoutRollback(PhaseFailed, err)
 		return
@@ -282,11 +332,12 @@ func (m *Manager) runUpdate(fromVersion, targetVersion string) {
 		m.failBeforeMigration(fmt.Errorf("保存旧部署环境：%w", err), fromVersion)
 		return
 	}
-	m.mu.Lock()
-	m.state.LastBackup = &backup
-	m.state.RollbackVersion = fromVersion
-	_ = m.saveStateLocked()
-	m.mu.Unlock()
+	if err := m.recordBackupForRollback(backup, fromVersion); err != nil {
+		// 备份本身已经校验通过，但回滚记录写不进 state.json 时更新器重启后找不到它，
+		// 迁移一旦失败就无法自动回退，所以这里停下来恢复旧服务。
+		m.failBeforeMigration(fmt.Errorf("保存回滚备份记录：%w", err), fromVersion)
+		return
+	}
 
 	m.setPhase(PhaseMigrating, "执行目标版本数据库迁移")
 	if err := m.composeWithImages(nextCompose, targetVersion, targetImages, m.config.StepTimeout, nil, "run", "--rm", "migrate"); err != nil {
@@ -315,17 +366,33 @@ func (m *Manager) runUpdate(fromVersion, targetVersion string) {
 		return
 	}
 	if updaterBinary != "" {
-		if err := replaceFile(updaterBinary, m.config.BinaryPath, 0o755); err != nil {
-			m.mu.Lock()
-			now := time.Now().UTC()
-			m.state.Operation.Phase = PhaseManualIntervention
-			m.state.Operation.FinishedAt = &now
-			m.state.Operation.Error = "应用已更新，但 Host Updater 自更新失败：" + safeOperationError(err)
-			m.appendLogLocked(PhaseManualIntervention, "应用版本已切换，更新器二进制需要人工更新")
-			_ = m.saveStateLocked()
-			m.mu.Unlock()
+		previousBinary, snapshotErr := m.snapshotUpdaterBinary()
+		if snapshotErr != nil {
+			// 没有旧二进制副本就无法在新版本启动失败时回退更新器，宁可不替换。
+			m.enterManualIntervention("应用已更新，但未能保留旧 Host Updater 副本，已跳过更新器自更新：" + safeOperationError(snapshotErr))
 			return
 		}
+		if err := replaceFile(updaterBinary, m.config.BinaryPath, 0o755); err != nil {
+			m.enterManualIntervention("应用已更新，但 Host Updater 自更新失败：" + safeOperationError(err))
+			return
+		}
+		m.mu.Lock()
+		now := time.Now().UTC()
+		m.state.Operation.Phase = PhaseSucceeded
+		m.state.Operation.FinishedAt = &now
+		m.state.Operation.Error = ""
+		m.appendLogLocked(PhaseSucceeded, fmt.Sprintf("已成功更新到 %s", targetVersion))
+		m.appendLogLocked(PhaseSucceeded, "Host Updater 二进制已同步到目标 Release")
+		m.restartPending = m.config.ServiceName != ""
+		saveErr := m.saveStateLocked()
+		m.mu.Unlock()
+		if saveErr != nil {
+			slog.Error("保存更新成功状态失败", "phase", PhaseSucceeded, "error", saveErr)
+		}
+		if m.config.ServiceName != "" {
+			go m.restartUpdaterAfterSelfUpdate(previousBinary)
+		}
+		return
 	}
 	m.mu.Lock()
 	now := time.Now().UTC()
@@ -333,14 +400,43 @@ func (m *Manager) runUpdate(fromVersion, targetVersion string) {
 	m.state.Operation.FinishedAt = &now
 	m.state.Operation.Error = ""
 	m.appendLogLocked(PhaseSucceeded, fmt.Sprintf("已成功更新到 %s", targetVersion))
-	if updaterBinary != "" {
-		m.appendLogLocked(PhaseSucceeded, "Host Updater 二进制已同步到目标 Release")
-	}
-	_ = m.saveStateLocked()
+	m.saveStateLockedOrLog("update_succeeded")
 	m.mu.Unlock()
-	if updaterBinary != "" && m.config.ServiceName != "" {
-		go m.restartSelf()
+}
+
+// enterManualIntervention 把已替换应用的更新器问题落成人工介入状态，保留既有错误信息。
+func (m *Manager) enterManualIntervention(message string) {
+	m.mu.Lock()
+	now := time.Now().UTC()
+	m.state.Operation.Phase = PhaseManualIntervention
+	m.state.Operation.FinishedAt = &now
+	m.state.Operation.Error = message
+	m.appendLogLocked(PhaseManualIntervention, "应用版本已切换，更新器二进制需要人工处理")
+	m.saveStateLockedOrLog("manual_intervention")
+	m.mu.Unlock()
+}
+
+// saveStateLockedOrLog 在关键阶段持久化状态并暴露写入失败；静默丢弃会让磁盘或权限
+// 问题伪装成正常进度，重启后运维看不到真实阶段。
+func (m *Manager) saveStateLockedOrLog(context string) {
+	if err := m.saveStateLocked(); err != nil {
+		slog.Error("保存更新器状态失败", "context", context, "error", err)
 	}
+}
+
+// recordBackupForRollback 记录本次备份与回退版本；写失败时回滚内存状态并返回错误，
+// 让调用方在迁移前停下。
+func (m *Manager) recordBackupForRollback(backup Backup, fromVersion string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	previousBackup, previousRollbackVersion := m.state.LastBackup, m.state.RollbackVersion
+	m.state.LastBackup = &backup
+	m.state.RollbackVersion = fromVersion
+	if err := m.saveStateLocked(); err != nil {
+		m.state.LastBackup, m.state.RollbackVersion = previousBackup, previousRollbackVersion
+		return err
+	}
+	return nil
 }
 
 func (m *Manager) failWithoutRollback(phase Phase, err error) {
@@ -351,7 +447,7 @@ func (m *Manager) failWithoutRollback(phase Phase, err error) {
 	m.state.Operation.Error = safeOperationError(err)
 	m.state.Operation.FinishedAt = &now
 	m.appendLogLocked(phase, "更新已中止，尚未修改运行版本")
-	_ = m.saveStateLocked()
+	m.saveStateLockedOrLog(string(phase))
 }
 
 // 迁移前只有容器被停止，恢复旧容器即可，不能恢复更早的数据库快照。
@@ -373,40 +469,13 @@ func (m *Manager) failWithRollback(cause error, targetVersion string, backup Bac
 	m.state.Operation.AutomaticRollback = true
 	m.state.Operation.Phase = PhaseRollingBack
 	m.appendLogLocked(PhaseRollingBack, "更新失败，正在自动恢复旧版本和数据库备份")
-	_ = m.saveStateLocked()
+	m.saveStateLockedOrLog("fail_with_rollback")
 	m.mu.Unlock()
 	m.runRollback(targetVersion, backup, true)
 }
 
 func (m *Manager) runRollback(targetVersion string, backup Backup, automatic bool) {
-	var failures []error
-	if err := m.compose(m.composePath(), targetVersion, 5*time.Minute, nil, "stop", "web", "backend"); err != nil {
-		failures = append(failures, err)
-	}
-	if _, err := os.Stat(m.previousComposePath()); err == nil {
-		if err := replaceFile(m.previousComposePath(), m.composePath(), 0o600); err != nil {
-			failures = append(failures, fmt.Errorf("恢复旧 Compose 配置：%w", err))
-		}
-	}
-	if _, err := os.Stat(m.previousEnvPath()); err == nil {
-		if err := replaceFile(m.previousEnvPath(), m.envPath(), 0o600); err != nil {
-			failures = append(failures, fmt.Errorf("恢复旧部署环境：%w", err))
-		}
-	}
-	if err := m.restoreDatabase(backup); err != nil {
-		failures = append(failures, err)
-	}
-	started := true
-	if err := m.compose(m.composePath(), targetVersion, m.config.StepTimeout, nil, "up", "-d", "--remove-orphans", "--wait", "--wait-timeout", "600"); err != nil {
-		started = false
-		failures = append(failures, err)
-	}
-	if started {
-		if err := m.verifyHealthy(targetVersion); err != nil {
-			failures = append(failures, err)
-		}
-	}
-	rollbackErr := errors.Join(failures...)
+	rollbackErr := m.restorePreviousVersion(targetVersion, backup)
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	now := time.Now().UTC()
@@ -421,13 +490,38 @@ func (m *Manager) runRollback(targetVersion string, backup Backup, automatic boo
 		m.state.Operation.RollbackError = ""
 		m.appendLogLocked(PhaseRolledBack, fmt.Sprintf("已恢复到 %s", targetVersion))
 	}
-	_ = m.saveStateLocked()
+	m.saveStateLockedOrLog("rollback")
+}
+
+func (m *Manager) restorePreviousVersion(targetVersion string, backup Backup) error {
+	// 只有前置恢复全部成功，才允许旧服务接触恢复后的数据库。
+	if err := m.compose(m.composePath(), targetVersion, 5*time.Minute, nil, "stop", "web", "backend", "yingce-agent"); err != nil {
+		return fmt.Errorf("停止待回退服务：%w", err)
+	}
+	if err := replaceFile(m.previousComposePath(), m.composePath(), 0o600); err != nil {
+		return fmt.Errorf("恢复旧 Compose 配置：%w", err)
+	}
+	if err := replaceFile(m.previousEnvPath(), m.envPath(), 0o600); err != nil {
+		return fmt.Errorf("恢复旧部署环境：%w", err)
+	}
+	if err := m.compose(m.composePath(), targetVersion, 2*time.Minute, nil, "config", "--quiet"); err != nil {
+		return fmt.Errorf("校验旧 Compose 配置：%w", err)
+	}
+	if err := m.restoreDatabase(backup); err != nil {
+		return err
+	}
+	if err := m.compose(m.composePath(), targetVersion, m.config.StepTimeout, nil, "up", "-d", "--pull", "never", "--remove-orphans", "--wait", "--wait-timeout", "600"); err != nil {
+		return err
+	}
+	return m.verifyHealthy(targetVersion)
 }
 
 func (m *Manager) snapshotLocked() Status {
 	current, err := m.currentVersion()
 	checks := m.checks(current, err)
 	status := Status{
+		Sources:         cloneSources(&m.state.Sources),
+		SourceProbe:     cloneSourceProbe(m.state.SourceProbe),
 		Supported:       true,
 		Connected:       true,
 		Repository:      m.config.Repository,
@@ -471,7 +565,7 @@ func (m *Manager) setPhase(phase Phase, message string) {
 	defer m.mu.Unlock()
 	m.state.Operation.Phase = phase
 	m.appendLogLocked(phase, message)
-	_ = m.saveStateLocked()
+	m.saveStateLockedOrLog(string(phase))
 }
 
 func (m *Manager) appendLogLocked(phase Phase, message string) {
@@ -576,6 +670,24 @@ func cloneBackup(value *Backup) *Backup {
 }
 
 func cloneOperation(value Operation) Operation {
+	value.Sources = cloneSources(value.Sources)
 	value.Logs = append([]LogEntry(nil), value.Logs...)
 	return value
+}
+
+func cloneSources(value *Sources) *Sources {
+	if value == nil {
+		return nil
+	}
+	cloned := *value
+	return &cloned
+}
+
+func cloneSourceProbe(value *SourceProbe) *SourceProbe {
+	if value == nil {
+		return nil
+	}
+	cloned := *value
+	cloned.Checks = append([]Check(nil), value.Checks...)
+	return &cloned
 }

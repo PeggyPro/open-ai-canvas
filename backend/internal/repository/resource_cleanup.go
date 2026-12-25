@@ -26,7 +26,7 @@ func (r *Repository) DeleteDetachedResources(resources []model.Resource, deletio
 	}
 	return r.db.Transaction(func(tx *gorm.DB) error {
 		var current []model.Resource
-		query := tx.Where("id IN ?", resourceIDs)
+		query := tx.Where("id IN ?", resourceIDs).Order("id")
 		if r.Dialect() == "postgres" {
 			query = query.Clauses(clause.Locking{Strength: "UPDATE"})
 		}
@@ -35,6 +35,9 @@ func (r *Repository) DeleteDetachedResources(resources []model.Resource, deletio
 		}
 		if len(current) != len(resources) {
 			return ErrResourceCleanupSetChanged
+		}
+		if err := New(tx).requireNoTaskResourceReferences(current); err != nil {
+			return err
 		}
 		// The service performs exact JSON parsing before entering this transaction.
 		// This conservative second check closes the common race where an Asset or
@@ -52,13 +55,44 @@ func (r *Repository) DeleteDetachedResources(resources []model.Resource, deletio
 			if err := tx.Model(&model.CanvasProject{}).Where("user_id = ?", resource.UserID).Pluck("payload_json", &canvasDocuments).Error; err != nil {
 				return err
 			}
-			documentsByUser[resource.UserID] = append(assetDocuments, canvasDocuments...)
+			var feedbackDocuments []string
+			if err := tx.Model(&model.UserFeedback{}).Where("user_id = ?", resource.UserID).Pluck("attachments", &feedbackDocuments).Error; err != nil {
+				return err
+			}
+			documentsByUser[resource.UserID] = append(append(assetDocuments, canvasDocuments...), feedbackDocuments...)
 		}
 		for _, resource := range current {
 			storageKey := "resource:" + resource.ID + `"`
 			fileURL := "/api/resources/" + resource.ID + "/"
 			for _, document := range documentsByUser[resource.UserID] {
 				if strings.Contains(document, storageKey) || strings.Contains(document, fileURL) {
+					return ErrResourceCleanupStillReferenced
+				}
+			}
+		}
+		logReferences, err := New(tx).APICallLogResourceReferences("", resourceIDs)
+		if err != nil {
+			return err
+		}
+		if len(logReferences) > 0 {
+			return ErrResourceCleanupStillReferenced
+		}
+		// The service reads the global appearance document before this
+		// transaction. Re-read it here so a brand, Live2D or update asset
+		// attached after that snapshot is not swept away. Field semantics stay
+		// in the service; a quoted-token check is a conservative superset for
+		// the resource IDs stored in that document.
+		var appearanceSettings []model.SystemSetting
+		appearanceQuery := tx.Where("key = ?", "appearance")
+		if r.Dialect() == "postgres" {
+			appearanceQuery = appearanceQuery.Clauses(clause.Locking{Strength: "SHARE"})
+		}
+		if err := appearanceQuery.Find(&appearanceSettings).Error; err != nil {
+			return err
+		}
+		for _, setting := range appearanceSettings {
+			for _, resourceID := range resourceIDs {
+				if strings.Contains(setting.ValueJSON, `"`+resourceID+`"`) {
 					return ErrResourceCleanupStillReferenced
 				}
 			}
@@ -70,6 +104,10 @@ func (r *Repository) DeleteDetachedResources(resources []model.Resource, deletio
 			{&model.Announcement{}, "image_resource_id IN ?"},
 			{&model.AnnouncementImageDraft{}, "resource_id IN ?"},
 			{&model.AssetRepresentation{}, "resource_id IN ?"},
+			{&model.Project{}, "cover_resource_id IN ?"},
+			{&model.WorkbenchTool{}, "icon_resource_id IN ?"},
+			{&model.WorkbenchTool{}, "cover_resource_id IN ?"},
+			{&model.CreationConversationResource{}, "resource_id IN ?"},
 			{&model.VoiceProfile{}, "sample_resource_id IN ?"},
 			{&model.ShotArtifact{}, "resource_id IN ?"},
 			// 短剧表直接持有参考图、段视频、尾帧、成片与历史版本，不出现在任何 JSON 文档里。

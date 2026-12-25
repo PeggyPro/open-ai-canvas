@@ -2,11 +2,15 @@ package app
 
 import (
 	"encoding/json"
+	"fmt"
+	"math"
 	"strconv"
 	"strings"
 
 	"yingce/backend/internal/canvas/contract"
 )
+
+const cloudAgentSingleImageOnly = "所选模型不支持单张图片生成，请选择支持单张生成的模型"
 
 // Resolve configuration separately from content, graph planning and billed
 // execution. User changes, persisted settings and optional LLM hints have
@@ -14,6 +18,9 @@ import (
 func (s *Service) resolveCloudAgentMediaConfiguration(a *cloudAgentMediaArgs, state *cloudAgentRuntime, raw string, doc, refs map[string]any) error {
 	if err := validateCloudAgentMediaConfigurationChange(a, state); err != nil {
 		return err
+	}
+	if a.VideoTarget != nil && a.VideoTarget.Kind == "drama_segment" {
+		return validateCloudAgentModelSelection(raw, *a)
 	}
 	selection, options, err := cloudAgentMediaDraftConfiguration(*a, doc)
 	if err != nil {
@@ -27,8 +34,11 @@ func (s *Service) resolveCloudAgentMediaConfiguration(a *cloudAgentMediaArgs, st
 		return err
 	}
 	// 尺寸编码须使用草稿的有效档位；归一化后仍恢复保存值，不能清除用户配置。
+	if options.DurationSeconds != nil && !a.ConfigurationChange.includes("durationSeconds") && float64(int(*options.DurationSeconds)) != *options.DurationSeconds {
+		return BadAuthRequest("所选视频生成时长须匹配模型的整数秒档位，请调整生成时长")
+	}
 	applyCloudAgentMediaDraftOptions(a, options)
-	if err := s.normalizeCloudAgentImageOptions(a, refs); err != nil {
+	if err := s.normalizeCloudAgentImageOptions(a, refs, false); err != nil {
 		return err
 	}
 	applyCloudAgentMediaDraftOptions(a, options)
@@ -43,28 +53,61 @@ func cloudAgentMediaDraftConfiguration(a cloudAgentMediaArgs, doc map[string]any
 		return nil, contract.Options{}, err
 	}
 	node := nodes[a.NodeID]
-	if node == nil || (a.Mode != "image" && a.Mode != "video") {
+	if node == nil || (a.Mode != "image" && a.Mode != "video" && a.Mode != "audio") {
 		return nil, contract.Options{}, nil
 	}
 	meta, _ := node["metadata"].(map[string]any)
 	var options contract.Options
 	var selection *contract.ModelSelection
+	legacyContract := false
+	hasStoredContract := false
 	if raw, exists := meta["generationSpec"]; exists {
+		hasStoredContract = true
 		encoded, err := json.Marshal(raw)
 		if err != nil {
 			return nil, options, err
 		}
-		spec, err := contract.Decode(encoded)
-		if err != nil || spec.Mode != a.Mode {
+		spec, err := contract.DecodeCanvasGenerationSpec(encoded)
+		if err == nil && spec.Mode == a.Mode {
+			options, selection = spec.Options, spec.ModelSelection
+		} else if err != nil && strings.HasPrefix(err.Error(), "generationSpec.version:") {
+			legacyContract = true
+		} else {
 			return nil, options, BadAuthRequest("草稿生成配置无效，未提交生成任务")
 		}
-		options, selection = spec.Options, spec.ModelSelection
-	} else {
-		config := map[string]any{}
-		for _, key := range []string{"size", "quality", "imageResolution", "imageParameters", "vquality"} {
-			config[key] = meta[key]
+	}
+	// A valid generation contract from an older Agent may omit fields that
+	// were still persisted in the flat canvas mirror. Preserve those values
+	// during migration without allowing the mirror to override an explicit
+	// canonical option (including zero or false).
+	if hasStoredContract && !legacyContract && options.DurationSeconds == nil {
+		if duration, ok := legacyCanvasDuration(meta["seconds"]); ok {
+			options.DurationSeconds = &duration
 		}
-		config["videoSeconds"], config["videoGenerateAudio"], config["videoWatermark"] = meta["seconds"], meta["generateAudio"], meta["watermark"]
+	}
+	if !hasStoredContract || legacyContract {
+		config := map[string]any{}
+		if raw, ok := meta["generationSpec"].(map[string]any); ok {
+			if storedOptions, ok := raw["options"].(map[string]any); ok {
+				for key, value := range storedOptions {
+					taskKey := map[string]string{"durationSeconds": "videoSeconds", "resolution": "vquality", "generateAudio": "videoGenerateAudio", "watermark": "videoWatermark"}[key]
+					if taskKey == "" {
+						taskKey = key
+					}
+					config[taskKey] = value
+				}
+			}
+		}
+		for _, key := range []string{"size", "quality", "imageResolution", "imageParameters", "vquality"} {
+			if _, exists := config[key]; !exists {
+				config[key] = meta[key]
+			}
+		}
+		for key, value := range map[string]any{"videoSeconds": meta["seconds"], "videoGenerateAudio": meta["generateAudio"], "videoWatermark": meta["watermark"], "audioMode": meta["audioMode"], "audioVoice": meta["audioVoice"], "audioFormat": meta["audioFormat"], "audioSpeed": meta["audioSpeed"], "audioInstructions": meta["audioInstructions"]} {
+			if _, exists := config[key]; !exists {
+				config[key] = value
+			}
+		}
 		options, err = contract.OptionsFromTaskConfig(a.Mode, config)
 		if err != nil {
 			return nil, options, BadAuthRequest("草稿生成配置无效，未提交生成任务")
@@ -85,6 +128,11 @@ func cloudAgentMediaDraftConfiguration(a cloudAgentMediaArgs, doc map[string]any
 	return selection, options, nil
 }
 
+func legacyCanvasDuration(value any) (float64, bool) {
+	duration, err := strconv.ParseFloat(strings.TrimSpace(fmt.Sprint(value)), 64)
+	return duration, err == nil && duration >= 0 && !math.IsInf(duration, 0)
+}
+
 func applyCloudAgentMediaDraftOptions(a *cloudAgentMediaArgs, options contract.Options) {
 	for _, field := range []struct {
 		name           string
@@ -99,7 +147,7 @@ func applyCloudAgentMediaDraftOptions(a *cloudAgentMediaArgs, options contract.O
 		}
 	}
 	if options.DurationSeconds != nil && !a.ConfigurationChange.includes("durationSeconds") {
-		a.Duration = *options.DurationSeconds
+		a.Duration = int(*options.DurationSeconds)
 	}
 	if options.GenerateAudio != nil && !a.ConfigurationChange.includes("videoGenerateAudio") {
 		a.VideoGenerateAudio = options.GenerateAudio
@@ -107,13 +155,15 @@ func applyCloudAgentMediaDraftOptions(a *cloudAgentMediaArgs, options contract.O
 	if options.Watermark != nil {
 		a.VideoWatermark = options.Watermark
 	}
+	if options.AudioMode != nil && a.AudioMode == "" {
+		a.AudioMode = *options.AudioMode
+	}
 }
 
-// Strip only undeclared optional image hints from LLM-authored calls, before
-// quoting or approval. Supported values, size, model and user approval edits
-// still pass through normal strict task admission; no model call is needed.
-func (s *Service) normalizeCloudAgentImageOptions(a *cloudAgentMediaArgs, refs map[string]any) error {
-	if a.Mode != "image" || (a.Quality == "" && a.ImageResolution == "" && lenAnySlice(refs["referenceImages"]) != 1) {
+// Credit quotes and approvals use the selected model's single-image contract.
+// Direct approval edits keep their other settings for strict task admission.
+func (s *Service) normalizeCloudAgentImageOptions(a *cloudAgentMediaArgs, refs map[string]any, userEdited bool) error {
+	if a.Mode != "image" {
 		return nil
 	}
 	var spec CapabilitySpec
@@ -146,6 +196,16 @@ func (s *Service) normalizeCloudAgentImageOptions(a *cloudAgentMediaArgs, refs m
 	}
 	if normalizeCapability(spec.Capability) != "image" {
 		return ModelCapabilityNotSupported("所选模型与图片生成能力不匹配")
+	}
+	if constraint, declared := spec.Options["count"]; declared {
+		count := 1
+		if !matchOptionConstraint("count", constraint, count) {
+			return BadAuthRequest(cloudAgentSingleImageOnly)
+		}
+		a.imageCount = &count
+	}
+	if userEdited || (a.Quality == "" && a.ImageResolution == "" && lenAnySlice(refs["referenceImages"]) != 1) {
+		return nil
 	}
 	if resolution, declared := spec.Options["imageResolution"]; declared {
 		if _, hasQuality := spec.Options["quality"]; !hasQuality && !a.ConfigurationChange.includes("quality") && a.ImageResolution == "" && a.Quality != "" && matchOptionConstraint("imageResolution", resolution, a.Quality) {

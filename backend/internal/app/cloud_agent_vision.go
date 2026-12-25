@@ -81,14 +81,6 @@ func cloudAgentImageMessageNodeIDs(message map[string]any) []string {
 	return nodes
 }
 
-// cloudAgentImageMessageNodeID 单图消息的节点 ID（多图消息请用 cloudAgentImageMessageNodeIDs）。
-func cloudAgentImageMessageNodeID(message map[string]any) string {
-	if nodes := cloudAgentImageMessageNodeIDs(message); len(nodes) > 0 {
-		return nodes[0]
-	}
-	return ""
-}
-
 // cloudAgentVisionEnabled 判断本轮渠道模型是否声明了图片输入能力。
 // 只有声明了 text.references.maxImages > 0 的文本模型才暴露看图工具，避免模型
 // 对着不支持图片的模型反复调用。
@@ -183,7 +175,7 @@ func (s *Service) prepareCloudAgentImageInspection(userID, canvasID string, stat
 			return nil, BadAuthRequest("指定节点不在当前画布")
 		}
 		// 角色卡查看的是其绑定的三视图/形象图；普通节点查看自身图片资源。
-		reference, _, err := cloudAgentMediaReference(s.repo, userID, canvas.ProjectID, node)
+		reference, _, err := cloudAgentMediaReference(s.repo, userID, node)
 		if err != nil {
 			return nil, err
 		}
@@ -195,8 +187,8 @@ func (s *Service) prepareCloudAgentImageInspection(userID, canvasID string, stat
 		if !ok || resourceBytes < 0 {
 			return nil, BadAuthRequest("图片资源大小信息无效")
 		}
-		if limits.MaxImageBytes > 0 && resourceBytes > limits.MaxImageBytes {
-			return nil, BadAuthRequest("参考图片文件超过当前模型大小限制")
+		if textModelImageRejectable(limits.MaxImageBytes) && resourceBytes > textModelImageCompressionMaxInput {
+			return nil, BadAuthRequest(textModelImageOversizedMessage())
 		}
 		cacheKey := cloudAgentImageInspectionCacheKey(nodeID, stringValue(reference["storageKey"]), canvas.Revision)
 		receipt := map[string]any{
@@ -345,8 +337,12 @@ func (s *Service) cloudAgentImageReferences(userID string, req CloudAgentRequest
 				if readErr != nil || resource.Status != "ready" || !strings.HasPrefix(strings.ToLower(resource.MimeType), "image/") {
 					return nil, BadAuthRequest("看图资源不可用、尚未就绪或不属于当前用户")
 				}
-				if resource.Size < 0 || (limits.MaxImageBytes > 0 && resource.Size > limits.MaxImageBytes) {
-					return nil, BadAuthRequest("参考图片文件超过当前模型大小限制")
+				if resource.Size < 0 {
+					return nil, BadAuthRequest("图片资源大小信息无效")
+				}
+				// 模型单图上限在发送时压缩后核（hydration）；这里只拒绝连读入内存都做不到的图。
+				if textModelImageRejectable(limits.MaxImageBytes) && resource.Size > textModelImageCompressionMaxInput {
+					return nil, BadAuthRequest(textModelImageOversizedMessage())
 				}
 				refs = append(refs, providerMedia{StorageKey: key, MimeType: resource.MimeType, Bytes: resource.Size, Width: resource.Width, Height: resource.Height})
 				seen[key] = true

@@ -1,6 +1,8 @@
 package assets
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"net/http"
 	"time"
 
@@ -14,13 +16,14 @@ type ResourceVariant string
 type DeliveryMode string
 
 const (
-	PurposeDisplay  AccessPurpose   = "display"
-	PurposeCopy     AccessPurpose   = "copy"
-	PurposeDownload AccessPurpose   = "download"
-	PurposeProcess  AccessPurpose   = "browser-process"
-	PurposeProvider AccessPurpose   = "provider-input"
-	VariantOriginal ResourceVariant = "original"
-	VariantPlayback ResourceVariant = "playback"
+	PurposeDisplay         AccessPurpose   = "display"
+	PurposeCopy            AccessPurpose   = "copy"
+	PurposeDownload        AccessPurpose   = "download"
+	PurposeProcess         AccessPurpose   = "browser-process"
+	PurposeEcommerceExport AccessPurpose   = "ecommerce-export"
+	PurposeProvider        AccessPurpose   = "provider-input"
+	VariantOriginal        ResourceVariant = "original"
+	VariantPlayback        ResourceVariant = "playback"
 	// VariantThumbnail 是画布展示档位；缩略图未生成前回落原件，保证请求不会因变体失败而退回平台重定向。
 	VariantThumbnail ResourceVariant = "thumbnail"
 	DeliveryCDN      DeliveryMode    = "cdn"
@@ -70,7 +73,7 @@ func NormalizeAccessOptions(options AccessOptions, allowProvider bool) (AccessOp
 		options.Variant = VariantOriginal
 	}
 	switch options.Purpose {
-	case PurposeDisplay, PurposeCopy, PurposeDownload, PurposeProcess:
+	case PurposeDisplay, PurposeCopy, PurposeDownload, PurposeProcess, PurposeEcommerceExport:
 	case PurposeProvider:
 		if !allowProvider {
 			return options, kernel.Forbidden("不允许请求模型输入凭据")
@@ -81,13 +84,30 @@ func NormalizeAccessOptions(options AccessOptions, allowProvider bool) (AccessOp
 	if options.Variant != VariantOriginal && options.Variant != VariantPlayback && options.Variant != VariantThumbnail {
 		return options, kernel.BadAuthRequest("资源变体无效")
 	}
-	if options.Purpose == PurposeCopy || options.Purpose == PurposeDownload || options.Purpose == PurposeProvider {
+	if options.Purpose == PurposeCopy || options.Purpose == PurposeDownload || options.Purpose == PurposeProvider || options.Purpose == PurposeEcommerceExport {
 		options.Variant = VariantOriginal
 	}
 	if options.Purpose != PurposeDownload {
 		options.DownloadName = ""
 	}
 	return options, nil
+}
+
+func ThumbnailObjectKey(original string) string {
+	if original == "" {
+		return ""
+	}
+	return original + ".thumb-v1.jpg"
+}
+
+func ThumbnailVariant(resource *model.Resource) (ResourceVariant, string) {
+	if resource.ThumbnailStatus == model.ThumbnailStatusFailed {
+		return VariantOriginal, "thumbnail_failed"
+	}
+	if resource.ThumbnailStatus == model.ThumbnailStatusReady && resource.ObjectKey != "" {
+		return VariantThumbnail, ""
+	}
+	return VariantOriginal, "thumbnail_not_needed"
 }
 
 // ResolveAccess is the sole delivery policy. The caller must authorize resource ownership/scene first.
@@ -103,6 +123,9 @@ func ResolveAccess(resource *model.Resource, setting storage.Settings, options A
 	}
 	if resource.Status != model.ResourceStatusReady {
 		return nil, AccessError(http.StatusConflict, "resource_not_ready", "资源尚未上传完成")
+	}
+	if options.Purpose == PurposeEcommerceExport && (resource.Kind != "image" || resource.Size > 32*1024*1024 || resource.Size <= 0 || (resource.MimeType != "image/png" && resource.MimeType != "image/jpeg" && resource.MimeType != "image/webp")) {
+		return nil, AccessError(http.StatusBadRequest, "ecommerce_export_invalid", "电商导出仅支持32 MB以内的PNG、JPEG和WebP商品图片")
 	}
 	// 有效期来自后台「资源与请求策略」；未注入运行时策略时回落到存储层默认值（均为 4 小时）。
 	runtime := storage.NormalizeSettings(storage.Settings{Runtime: setting.Runtime}).Runtime
@@ -135,10 +158,20 @@ func ResolveAccess(resource *model.Resource, setting storage.Settings, options A
 			access.FallbackReason = "playback_not_ready"
 		}
 	}
+	objectKey := resource.ObjectKey
 	if options.Variant == VariantThumbnail {
-		access.FallbackReason = "thumbnail_not_ready"
+		access.ActualVariant, access.FallbackReason = ThumbnailVariant(resource)
+		if access.ActualVariant == VariantThumbnail {
+			objectKey = ThumbnailObjectKey(objectKey)
+		}
+		keyDigest := sha256.Sum256([]byte(objectKey))
+		access.Revision += ":" + resource.ThumbnailStatus + ":" + string(access.ActualVariant) + ":" + hex.EncodeToString(keyDigest[:8])
 	}
-	if resource.Provider == "local" {
+	if options.Purpose == PurposeEcommerceExport {
+		access.Delivery = DeliveryProxy
+		access.FallbackReason = "ecommerce_export_processing"
+		access.ExpiresAt = nil
+	} else if resource.Provider == "local" {
 		access.Delivery = DeliveryLocal
 	} else if !InlineMediaType(resource.MimeType) {
 		// A redirect cannot enforce our attachment and sandbox response headers.
@@ -162,7 +195,7 @@ func ResolveAccess(resource *model.Resource, setting storage.Settings, options A
 		access.URL, err = storage.SignedOriginObjectDownloadURL(setting, resource.ObjectKey, expires, options.DownloadName)
 		access.Delivery = DeliveryOrigin
 	} else if storage.CDNEnabled(setting) {
-		access.URL, err = storage.SignCDNURL(setting, resource.ObjectKey, expires)
+		access.URL, err = storage.SignCDNURL(setting, objectKey, expires)
 		access.Delivery = DeliveryCDN
 		if setting.Delivery.CDNAuthMode == "public" {
 			access.ExpiresAt = nil
@@ -171,12 +204,12 @@ func ResolveAccess(resource *model.Resource, setting storage.Settings, options A
 		return nil, AccessError(503, "resource_cdn_unconfigured", "CDN 访问鉴权未配置，请检查存储分发设置")
 	} else if storage.PublicOrigin(setting) {
 		if signedAt.IsZero() {
-			access.URL, err = storage.SignedOriginObjectURL(setting, resource.ObjectKey, expires)
+			access.URL, err = storage.SignedOriginObjectURL(setting, objectKey, expires)
 		} else {
-			access.URL, err = storage.SignedOriginObjectDisplayURL(setting, resource.ObjectKey, signedAt, expires)
+			access.URL, err = storage.SignedOriginObjectDisplayURL(setting, objectKey, signedAt, expires)
 		}
 		access.Delivery = DeliveryOrigin
-		if setting.CDNBaseURL != "" {
+		if setting.CDNBaseURL != "" && (options.Variant != VariantThumbnail || access.FallbackReason == "") {
 			access.FallbackReason = "cdn_auth_unconfigured"
 		}
 	} else if options.Purpose == PurposeProvider && setting.Delivery.AllowPrivateProxy {

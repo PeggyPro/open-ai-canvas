@@ -193,6 +193,10 @@ func (s *Service) loadRouteCatalog() (*routeCatalogSnapshot, error) {
 // 否则会出现“目录显示可用、任务实际走另一条线路”的配置漂移。
 // access 为 nil 时不按用户分组过滤线路，只允许内部能力探测和离线迁移工具使用。
 func (s *Service) ResolveLogicalModel(access *userGroupAccess, logicalModelID string, intent ModelRequestIntent) (*RoutedModel, error) {
+	return s.resolveLogicalModel(access, logicalModelID, intent, "")
+}
+
+func (s *Service) resolveLogicalModel(access *userGroupAccess, logicalModelID string, intent ModelRequestIntent, requiredRouteID string) (*RoutedModel, error) {
 	snapshot, err := s.routeCatalogSnapshot()
 	if err != nil {
 		return nil, err
@@ -203,12 +207,22 @@ func (s *Service) ResolveLogicalModel(access *userGroupAccess, logicalModelID st
 	}
 	intent = resolveModelRequestIntent(cached.ProductSpec, intent, cached.Defaults)
 	if parameters := cached.ProductSpec.ImageParameters; parameters != nil {
-		if _, err := resolveImageParameterValues(parameters, intent.Options); err != nil {
+		if _, err := resolveImageParameterValues(parameters, imageProtocolParameterValues(intent.Options)); err != nil {
 			return nil, err
 		}
 	}
 	if match := MatchCapability(cached.ProductSpec, intent); !match.Matched {
 		return nil, modelCapabilityMismatchError(match)
+	}
+	if requiredRouteID != "" {
+		var routes []cachedLogicalRoute
+		for _, route := range cached.Routes {
+			if route.Route.ID == requiredRouteID {
+				routes = append(routes, route)
+				break
+			}
+		}
+		cached.Routes = routes
 	}
 	eligible := s.eligibleLogicalRoutes(access, cached.Routes, intent, nil, cached.Model.PricePolicy == "channel")
 	if len(eligible) == 0 {
@@ -263,32 +277,53 @@ func channelModelHasActivePriceTier(channelModel model.ChannelModel) bool {
 
 // channelModelPriceTierForIntent 使用“精确规格优先、通配规格兜底”的规则。SKU 选择器与
 // 运行意图使用同一组规范键，因而图片质量/画幅、视频分辨率/时长和生成操作都能独立定价。
-func channelModelPriceTierForIntent(channelModel model.ChannelModel, intent ModelRequestIntent, specs ...CapabilitySpec) *model.ChannelModelPriceTier {
-	selector := skuSelectorForIntent(intent)
+type priceTierCandidate struct {
+	tier     *model.ChannelModelPriceTier
+	selector map[string]string
+}
+
+// priceTierCandidates 统一构造请求选择器并过滤掉停用、未定价和不兼容的价格档。
+func priceTierCandidates(channelModel model.ChannelModel, intent ModelRequestIntent, specs ...CapabilitySpec) (map[string]string, []priceTierCandidate) {
+	requested := skuSelectorForIntent(intent)
 	parameters := imagePriceParametersForChannel(channelModel, specs...)
 	if parameters != nil {
-		selector = imagePriceSelectorForParameters(parameters, intent)
+		requested = imagePriceSelectorForParameters(parameters, intent)
 	}
-	bestScore := -1
-	var best *model.ChannelModelPriceTier
+	candidates := make([]priceTierCandidate, 0, len(channelModel.PriceTiers))
 	for index := range channelModel.PriceTiers {
 		tier := &channelModel.PriceTiers[index]
 		if !tier.Enabled || !tier.PriceConfigured {
 			continue
 		}
-		tierSelector := skuSelectorForTier(*tier)
+		tierSelector, err := skuSelectorForTier(*tier)
+		if err != nil {
+			continue
+		}
 		if parameters != nil {
-			tierSelector = model.DecodeSKUSelector(tier.SelectorJSON)
+			tierSelector, err = model.DecodeSKUSelector(tier.SelectorJSON)
+			if err != nil {
+				continue
+			}
 			if validateImageParameterPriceSelector(parameters, tierSelector) != nil {
 				continue
 			}
 		}
-		matched, score := matchSKUSelector(tierSelector, selector)
+		candidates = append(candidates, priceTierCandidate{tier: tier, selector: tierSelector})
+	}
+	return requested, candidates
+}
+
+func channelModelPriceTierForIntent(channelModel model.ChannelModel, intent ModelRequestIntent, specs ...CapabilitySpec) *model.ChannelModelPriceTier {
+	requested, candidates := priceTierCandidates(channelModel, intent, specs...)
+	bestScore := -1
+	var best *model.ChannelModelPriceTier
+	for _, candidate := range candidates {
+		matched, score := matchSKUSelector(candidate.selector, requested)
 		if !matched {
 			continue
 		}
 		if score > bestScore {
-			best, bestScore = tier, score
+			best, bestScore = candidate.tier, score
 		}
 	}
 	return best
@@ -298,24 +333,10 @@ func channelModelPriceTierForIntent(channelModel model.ChannelModel, intent Mode
 // omitted from the intent is still a choice, while every supplied selector
 // value must be compatible with at least one active, configured tier.
 func channelModelHasCompatiblePriceTier(channelModel model.ChannelModel, intent ModelRequestIntent, specs ...CapabilitySpec) bool {
-	requested := skuSelectorForIntent(intent)
-	parameters := imagePriceParametersForChannel(channelModel, specs...)
-	if parameters != nil {
-		requested = imagePriceSelectorForParameters(parameters, intent)
-	}
-	for _, tier := range channelModel.PriceTiers {
-		if !tier.Enabled || !tier.PriceConfigured {
-			continue
-		}
+	requested, candidates := priceTierCandidates(channelModel, intent, specs...)
+	for _, candidate := range candidates {
 		compatible := true
-		tierSelector := skuSelectorForTier(tier)
-		if parameters != nil {
-			tierSelector = model.DecodeSKUSelector(tier.SelectorJSON)
-			if validateImageParameterPriceSelector(parameters, tierSelector) != nil {
-				continue
-			}
-		}
-		for key, expected := range tierSelector {
+		for key, expected := range candidate.selector {
 			expected = strings.TrimSpace(expected)
 			if expected == "" || expected == "*" {
 				continue
@@ -342,8 +363,8 @@ func skuSelectorForIntent(intent ModelRequestIntent) map[string]string {
 		// 价格档按实际参考素材归类。供应商执行仍可使用 reference_to_video、extend
 		// 等细分操作；计价时视频参考优先归为视频生视频，其余图片参考无论数量
 		// 都归为图生视频。
-		if selector["operation"] == VideoProcessingOperationEnhance {
-			// 画质增强等处理任务保留自身 operation，价格档可单独按 enhance 定价。
+		if selector["operation"] == VideoProcessingOperationEnhance || selector["operation"] == VideoProcessingOperationDepth {
+			// 处理任务保留自身 operation，使用独立价格档。
 		} else if intent.Inputs["video"] > 0 {
 			selector["operation"] = "video_to_video"
 		} else if intent.Inputs["image"] > 0 {
@@ -352,8 +373,10 @@ func skuSelectorForIntent(intent ModelRequestIntent) map[string]string {
 		if count := intent.Inputs["image"]; count > 0 {
 			selector["imageCount"] = strconv.Itoa(count)
 		}
-		if value := normalizeChannelModelTierResolution(fmt.Sprint(intent.Options["vquality"])); value != "*" {
-			selector["vquality"] = value
+		if raw := intent.Options["vquality"]; raw != nil {
+			if value := normalizeChannelModelTierResolution(fmt.Sprint(raw)); value != "*" {
+				selector["vquality"] = value
+			}
 		}
 		if seconds, err := strconv.Atoi(strings.TrimSpace(fmt.Sprint(intent.Options["videoSeconds"]))); err == nil && seconds > 0 {
 			selector["videoSeconds"] = strconv.Itoa(seconds)
@@ -370,7 +393,9 @@ func skuSelectorForIntent(intent ModelRequestIntent) map[string]string {
 				selector[name] = fmt.Sprint(value)
 			}
 		}
-		if intent.Inputs["image"] > 0 {
+		if intent.Operation == ImageOperationLayeredGeneration || intent.Operation == ImageOperationDecomposition {
+			selector["operation"] = intent.Operation
+		} else if intent.Inputs["image"] > 0 {
 			selector["operation"] = "image_to_image"
 		} else {
 			selector["operation"] = "text_to_image"
@@ -380,7 +405,7 @@ func skuSelectorForIntent(intent ModelRequestIntent) map[string]string {
 		quality := normalizeImagePriceQuality(rawQuality, "")
 		if quality != "" {
 			selector["quality"] = quality
-			if isImageResolutionTier(quality) {
+			if declaredImageResolutionTier(quality) != "" {
 				selector["resolution"] = quality
 			}
 		}
@@ -430,16 +455,7 @@ func normalizeImagePriceQuality(rawQuality string, rawSize string) string {
 	if quality != "" && quality != "auto" && quality != "any" {
 		return quality
 	}
-	parts := strings.Split(strings.ToLower(strings.TrimSpace(rawSize)), "x")
-	if len(parts) != 2 {
-		return ""
-	}
-	width, widthErr := strconv.ParseInt(strings.TrimSpace(parts[0]), 10, 64)
-	height, heightErr := strconv.ParseInt(strings.TrimSpace(parts[1]), 10, 64)
-	if widthErr != nil || heightErr != nil || width <= 0 || height <= 0 || width > (1<<32)/height {
-		return ""
-	}
-	return imageResolutionTierForSize(width, height)
+	return imageResolutionFromSize(rawSize)
 }
 
 func imageResolutionFromSize(rawSize string) string {
@@ -456,17 +472,15 @@ func imageResolutionFromSize(rawSize string) string {
 }
 
 func isImageResolutionTier(value string) bool {
-	switch strings.ToLower(strings.TrimSpace(value)) {
-	case "1k", "1.5k", "2k", "4k":
-		return true
-	default:
-		return false
-	}
+	return declaredImageResolutionTier(value) != ""
 }
 
-func skuSelectorForTier(tier model.ChannelModelPriceTier) map[string]string {
-	selector := model.DecodeSKUSelector(tier.SelectorJSON)
-	if quality := strings.ToLower(strings.TrimSpace(selector["quality"])); isImageResolutionTier(quality) && strings.TrimSpace(selector["resolution"]) == "" {
+func skuSelectorForTier(tier model.ChannelModelPriceTier) (map[string]string, error) {
+	selector, err := model.DecodeSKUSelector(tier.SelectorJSON)
+	if err != nil {
+		return nil, err
+	}
+	if quality := strings.ToLower(strings.TrimSpace(selector["quality"])); declaredImageResolutionTier(quality) != "" && strings.TrimSpace(selector["resolution"]) == "" {
 		selector["resolution"] = quality
 		delete(selector, "quality")
 	}
@@ -478,7 +492,7 @@ func skuSelectorForTier(tier model.ChannelModelPriceTier) map[string]string {
 			selector["videoSeconds"] = strconv.Itoa(tier.VideoSeconds)
 		}
 	}
-	return selector
+	return selector, nil
 }
 
 func matchSKUSelector(tier map[string]string, requested map[string]string) (bool, int) {
@@ -500,11 +514,12 @@ func matchSKUSelector(tier map[string]string, requested map[string]string) (bool
 	return true, score
 }
 
-func (s *Service) logicalRouteBlocked(route cachedLogicalRoute) bool {
-	now := time.Now()
-	keys := []string{"channel:" + route.ChannelModel.ChannelID, "channel-model:" + route.ChannelModel.ID, "route:" + route.Route.ID}
+const routeHealthRedisTimeout = 200 * time.Millisecond
+
+func (s *Service) localRouteBlocked(keys []string, now time.Time) bool {
 	// 这里会删除过期项，必须使用写锁；不要改成 RLock。
 	s.routeHealthMu.Lock()
+	defer s.routeHealthMu.Unlock()
 	for _, key := range keys {
 		until, exists := s.routeHealthBlocked[key]
 		if !exists {
@@ -514,23 +529,29 @@ func (s *Service) logicalRouteBlocked(route cachedLogicalRoute) bool {
 			delete(s.routeHealthBlocked, key)
 			continue
 		}
-		s.routeHealthMu.Unlock()
 		return true
 	}
-	s.routeHealthMu.Unlock()
+	return false
+}
 
+func (s *Service) logicalRouteBlocked(route cachedLogicalRoute) bool {
+	now := time.Now()
+	keys := []string{"channel:" + route.ChannelModel.ChannelID, "channel-model:" + route.ChannelModel.ID, "route:" + route.Route.ID}
+	if s.localRouteBlocked(keys, now) {
+		return true
+	}
 	if s.coordinator == nil || !s.coordinator.HasRedis() {
 		return false
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	ctx, cancel := context.WithTimeout(context.Background(), routeHealthRedisTimeout)
 	defer cancel()
+	blocked, err := s.coordinator.RouteBlockedUntilBatch(ctx, keys)
+	if err != nil {
+		log.Printf("logical route distributed health check failed keys=%v: %v", keys, err)
+		return false
+	}
 	for _, key := range keys {
-		until, err := s.coordinator.RouteBlockedUntil(ctx, key)
-		if err != nil {
-			log.Printf("logical route distributed health check failed key=%s: %v", key, err)
-			return false
-		}
-		if until.After(now) {
+		if until := blocked[key]; until.After(now) {
 			return true
 		}
 	}

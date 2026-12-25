@@ -3,7 +3,6 @@ package storage
 import (
 	"bytes"
 	"context"
-	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -60,15 +59,22 @@ func NewS3Client(setting Settings, timeout time.Duration) (*awss3.S3, error) {
 		return nil, err
 	}
 	if setting.Region == "" || setting.Bucket == "" || setting.AccessKeyID == "" || setting.AccessKeySecret == "" {
-		return nil, errors.New("S3 Region、Bucket 或访问密钥不完整")
+		return nil, fmt.Errorf("%s Region、Bucket 或访问密钥不完整", s3ServiceName(setting))
+	}
+	forcePathStyle := setting.PathStyle || !StandardAWSS3Endpoint(endpoint.String())
+	sessionToken := setting.SessionToken
+	if setting.Provider == volcengineTOSProvider {
+		// TOS 的 S3 兼容域名按 virtual-hosted 访问 Bucket；平台只保存长期 AK/SK。
+		forcePathStyle = false
+		sessionToken = ""
 	}
 	httpClient := outbound.OutboundHTTPClient(timeout)
 	config := aws.NewConfig().
 		WithRegion(setting.Region).
 		WithEndpoint(endpoint.String()).
-		WithCredentials(credentials.NewStaticCredentials(setting.AccessKeyID, setting.AccessKeySecret, setting.SessionToken)).
+		WithCredentials(credentials.NewStaticCredentials(setting.AccessKeyID, setting.AccessKeySecret, sessionToken)).
 		WithHTTPClient(httpClient).
-		WithS3ForcePathStyle(setting.PathStyle || !StandardAWSS3Endpoint(endpoint.String())).
+		WithS3ForcePathStyle(forcePathStyle).
 		WithDisableSSL(endpoint.Scheme == "http")
 	sess, err := session.NewSession(config)
 	if err != nil {
@@ -100,7 +106,12 @@ func putS3Object(ctx context.Context, setting Settings, objectKey string, mimeTy
 			return "", readErr
 		}
 		if size >= 0 && int64(len(data)) != size {
-			return "", errors.New("S3 上传内容长度与资源记录不一致")
+			return "", fmt.Errorf("%s 上传内容长度与资源记录不一致", s3ServiceName(setting))
+		}
+		// 长度未知时 Above limit 的读取结果与刚好在上限内的内容无法区分，静默截断会
+		// 让对象以不完整内容上传成功，因此这里直接拒绝。
+		if size < 0 && int64(len(data)) > maxBufferedUploadSize(setting) {
+			return "", fmt.Errorf("%s 上传内容超过缓冲上限 %d 字节且未提供长度，无法保证完整性", s3ServiceName(setting), maxBufferedUploadSize(setting))
 		}
 		seekable = bytes.NewReader(data)
 	}
@@ -113,12 +124,16 @@ func putS3Object(ctx context.Context, setting Settings, objectKey string, mimeTy
 	}
 	output, err := client.PutObjectWithContext(ctx, input)
 	if err != nil {
-		return "", fmt.Errorf("S3 上传失败：%w", err)
+		return "", fmt.Errorf("%s 上传失败：%w", s3ServiceName(setting), err)
 	}
 	return strings.Trim(aws.StringValue(output.ETag), `"`), nil
 }
 
 func GetS3ObjectRange(setting Settings, objectKey string, rangeHeader string) (*ObjectStream, error) {
+	return getS3ObjectRange(context.Background(), setting, objectKey, rangeHeader)
+}
+
+func getS3ObjectRange(ctx context.Context, setting Settings, objectKey string, rangeHeader string) (*ObjectStream, error) {
 	setting = NormalizeSettings(setting)
 	client, err := NewS3Client(setting, transferTimeout(setting))
 	if err != nil {
@@ -128,18 +143,18 @@ func GetS3ObjectRange(setting Settings, objectKey string, rangeHeader string) (*
 	if rangeHeader != "" {
 		input.Range = aws.String(rangeHeader)
 	}
-	output, err := client.GetObjectWithContext(context.Background(), input)
+	output, err := client.GetObjectWithContext(ctx, input)
 	if err != nil {
 		if requestFailure, ok := err.(awserr.RequestFailure); ok && requestFailure.StatusCode() == http.StatusRequestedRangeNotSatisfiable {
 			return &ObjectStream{Body: io.NopCloser(bytes.NewReader(nil)), StatusCode: http.StatusRequestedRangeNotSatisfiable, AcceptRanges: "bytes"}, nil
 		}
-		return nil, fmt.Errorf("S3 读取失败：%w", err)
+		return nil, fmt.Errorf("%s 读取失败：%w", s3ServiceName(setting), err)
 	}
 	status := http.StatusOK
 	if rangeHeader != "" && aws.StringValue(output.ContentRange) != "" {
 		status = http.StatusPartialContent
 	}
-	return &ObjectStream{Body: output.Body, StatusCode: status, ContentLength: aws.Int64Value(output.ContentLength), ContentRange: aws.StringValue(output.ContentRange), AcceptRanges: kernel.FirstNonEmpty(aws.StringValue(output.AcceptRanges), "bytes")}, nil
+	return &ObjectStream{Body: output.Body, ETag: aws.StringValue(output.ETag), StatusCode: status, ContentLength: aws.Int64Value(output.ContentLength), ContentRange: aws.StringValue(output.ContentRange), AcceptRanges: kernel.FirstNonEmpty(aws.StringValue(output.AcceptRanges), "bytes")}, nil
 }
 
 func SignedS3ObjectURL(setting Settings, objectKey string, expiresAt time.Time) (string, error) {
@@ -153,7 +168,7 @@ func signedS3ObjectURL(setting Settings, objectKey string, signing objectURLSign
 		return "", err
 	}
 	if !signing.ExpiresAt.After(time.Now()) {
-		return "", errors.New("S3 签名有效期必须晚于当前时间")
+		return "", fmt.Errorf("%s 签名有效期必须晚于当前时间", s3ServiceName(setting))
 	}
 	input := &awss3.GetObjectInput{Bucket: aws.String(setting.Bucket), Key: aws.String(strings.TrimLeft(objectKey, "/"))}
 	if signing.CacheControl != "" {
@@ -169,25 +184,13 @@ func signedS3ObjectURL(setting Settings, objectKey string, signing objectURLSign
 	req.Handlers.Sign.Swap(awsv4.SignRequestHandler.Name, request.NamedHandler{Name: awsv4.SignRequestHandler.Name, Fn: func(r *request.Request) {
 		awsv4.SignSDKRequestWithCurrentTime(r, func() time.Time { return signedAt }, func(s *awsv4.Signer) { s.DisableURIPathEscaping = true })
 	}})
-	value, err := req.Presign(signing.ExpiresAt.Sub(signedAt))
+	value, err := req.Presign(sigV4PresignTTL(signedAt, signing.ExpiresAt))
 	if err != nil {
-		return "", fmt.Errorf("S3 下载地址签名失败：%w", err)
+		return "", fmt.Errorf("%s 下载地址签名失败：%w", s3ServiceName(setting), err)
 	}
 	return value, nil
 }
 
 func DeleteS3Object(setting Settings, objectKey string) error {
-	setting = NormalizeSettings(setting)
-	client, err := NewS3Client(setting, transferTimeout(setting))
-	if err != nil {
-		return err
-	}
-	_, err = client.DeleteObjectWithContext(context.Background(), &awss3.DeleteObjectInput{Bucket: aws.String(setting.Bucket), Key: aws.String(strings.TrimLeft(objectKey, "/"))})
-	if requestFailure, ok := err.(awserr.RequestFailure); ok && requestFailure.StatusCode() == http.StatusNotFound {
-		return nil
-	}
-	if err != nil {
-		return fmt.Errorf("删除 S3 对象失败：%w", err)
-	}
-	return nil
+	return DeleteOSSObjectContext(context.Background(), setting, strings.TrimLeft(strings.TrimSpace(objectKey), "/"))
 }

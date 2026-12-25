@@ -47,7 +47,9 @@ func (w *taskLifecycleCoordinator) retryTask(userID string, id string) (*model.T
 		case "recover_result":
 			return nil, BadAuthRequest("上一次调用已成功但结果保存失败，请先完成结果核对后再重试")
 		case "reconcile_submission":
-			return nil, BadAuthRequest("上一次调用的结果或费用仍在核对中，处理完成前不能重复提交")
+			if taskIsAudio(task, nil) {
+				return nil, BadAuthRequest("上一次调用的结果或费用仍在核对中，处理完成前不能重复提交")
+			}
 		}
 	}
 	if task.CreationSubmissionID != nil {
@@ -62,7 +64,7 @@ func (w *taskLifecycleCoordinator) retryTask(userID string, id string) (*model.T
 	if task.ProviderCancelStatus == model.ProviderCancelStatusRequested {
 		return nil, BadAuthRequest("上游取消状态仍在确认中，请确认费用结果后再重试")
 	}
-	if err := s.taskBilling().CheckRetryEligibility(task.BillingOrderID); err != nil {
+	if err := s.taskBilling().CheckRetryEligibility(task); err != nil {
 		if errors.Is(err, errTaskBillingReview) {
 			return nil, BadAuthRequest("上一次调用费用仍在核对中，处理完成前不能重复提交")
 		}
@@ -79,10 +81,8 @@ func (w *taskLifecycleCoordinator) retryTask(userID string, id string) (*model.T
 	if err := json.Unmarshal([]byte(decryptedInput), &billingInput); err != nil {
 		return nil, err
 	}
-	if task.WorkbenchKind == WorkbenchKindAudio || workbenchKindFromTaskInput(billingInput, task.Type) == WorkbenchKindAudio {
-		if err := s.RequireFeature(FeatureAudioWorkbench); err != nil {
-			return nil, err
-		}
+	if err := s.requireTaskGenerationFeatures(userID, task.ProjectID, task.Type, task.Operation, task.WorkbenchKind, billingInput); err != nil {
+		return nil, err
 	}
 	if err := s.prepareLogicalTaskRetry(task, billingInput); err != nil {
 		return nil, err
@@ -105,7 +105,19 @@ func (w *taskLifecycleCoordinator) retryTask(userID string, id string) (*model.T
 	if err := s.ensureTaskProjectActive(userID, task.ProjectID); err != nil {
 		return nil, err
 	}
-	task, err = s.repo.RetryTaskWithBilling(userID, task, billingOrder, policy.Task.ActiveTaskLimit)
+	// 创建任务时的容量检查不产生预留；排队期间上传可能占满账号容量。
+	// 重试预扣前必须按当前已用和预留容量重新校验，避免扣费后才在产物回存失败。
+	if err := s.requireStoredFileCapacityForTask(userID, task.Type, policy); err != nil {
+		return nil, err
+	}
+	task, err = s.repo.RetryTaskWithBilling(userID, task, billingOrder, policy.Task.ActiveTaskLimit, authorizeRetryBillingRelease)
+	if errors.Is(err, repository.ErrTaskBillingReview) {
+		return nil, BadAuthRequest("上一次调用费用仍在核对中，处理完成前不能重复提交")
+	}
+	var poolErr *repository.InsufficientPoolCreditsError
+	if errors.As(err, &poolErr) {
+		return nil, BadAuthRequest(poolErr.Error())
+	}
 	if errors.Is(err, repository.ErrInsufficientCredits) {
 		return nil, BadAuthRequest("积分不足，请先使用兑换码充值")
 	}
@@ -122,11 +134,43 @@ func (w *taskLifecycleCoordinator) retryTask(userID string, id string) (*model.T
 	return taskForOutput(*task), nil
 }
 
+// 只使用锁定的旧执行证据授权释放；缺少诊断或上游状态不明不能推断为未提交。
+func authorizeRetryBillingRelease(repo *repository.Repository, task *model.Task, order *model.BillingOrder) error {
+	diagnostic := taskExecutionDiagnostic(task)
+	if task.MediaRecoveryJSON != "" || task.ResultJSON != "" || task.TextDraft != "" ||
+		task.ProviderCancelStatus == model.ProviderCancelStatusRequested || task.ProviderCancelStatus == model.ProviderCancelStatusUncertain ||
+		(diagnostic != nil && (diagnostic.Code == "result_persistence_failed" || diagnostic.RetryClass == "recover_result")) {
+		return repository.ErrTaskBillingReview
+	}
+	hasSuccessfulCall, err := repo.BillingOrderHasSuccessfulBillableCall(order.ID)
+	if err != nil {
+		return err
+	}
+	if hasSuccessfulCall {
+		return repository.ErrTaskBillingReview
+	}
+	if diagnostic != nil && !diagnostic.TaskSubmitted && diagnostic.SubmissionOutcome == "not_submitted" && task.ProviderRequestID == "" && order.ProviderRequestID == "" {
+		return nil
+	}
+	terminalFailure, err := repo.BillingOrderHasTerminalFailure(order.ID)
+	if err != nil {
+		return err
+	}
+	if !terminalFailure {
+		return repository.ErrTaskBillingReview
+	}
+	return nil
+}
+
 func (w *taskLifecycleCoordinator) cancelTask(ctx context.Context, userID string, id string) (*model.Task, error) {
 	return w.cancelTaskWithIntent(ctx, userID, id, model.TaskCancellationIntent{Source: model.TaskCancellationUserRequest, ActorID: userID})
 }
 
 func (w *taskLifecycleCoordinator) cancelTaskWithIntent(_ context.Context, userID string, id string, intent model.TaskCancellationIntent) (*model.Task, error) {
+	return w.cancelTaskWithCommit(userID, id, intent, nil)
+}
+
+func (w *taskLifecycleCoordinator) cancelTaskWithCommit(userID, id string, intent model.TaskCancellationIntent, onQueuedCancel func(*repository.Repository) error) (*model.Task, error) {
 	s := w.service
 	switch intent.Source {
 	case model.TaskCancellationUserRequest, model.TaskCancellationParentCancelled, model.TaskCancellationParentFailed, model.TaskCancellationWorkerContext:
@@ -136,6 +180,9 @@ func (w *taskLifecycleCoordinator) cancelTaskWithIntent(_ context.Context, userI
 	task, err := s.repo.TaskForUser(userID, id)
 	if err != nil {
 		return nil, err
+	}
+	if onQueuedCancel != nil && task.Status != model.TaskStatusQueued {
+		return nil, repository.ErrTaskStateConflict
 	}
 	if task.Status != model.TaskStatusQueued && task.Status != model.TaskStatusRunning {
 		if task.Status == model.TaskStatusCancelled {
@@ -150,19 +197,41 @@ func (w *taskLifecycleCoordinator) cancelTaskWithIntent(_ context.Context, userI
 	// 用户一旦看到任务进入上游提交/生成阶段，即使 request ID 尚未来得及写回，
 	// 也必须按“可能已经产生上游费用”处理。父任务失败和 worker context 属于
 	// 内部协调，仍需继续走下面的上游取消/对账流程，不能被这条 UI 规则截断。
-	if intent.Source == model.TaskCancellationUserRequest && taskUpstreamSubmitted(task) {
+	upstreamSubmitted := taskUpstreamSubmitted(task)
+	if intent.Source == model.TaskCancellationUserRequest && upstreamSubmitted {
+		if onQueuedCancel != nil {
+			return nil, repository.ErrTaskStateConflict
+		}
 		return nil, BadAuthRequest("第三方请求已提交，任务不可取消")
 	}
-	originalStatus := task.Status
-	upstreamSubmitted := taskUpstreamSubmitted(task)
+	isAudio := taskIsAudio(task, nil)
+	notSubmitted := task.Status == model.TaskStatusQueued
+	if isAudio {
+		notSubmitted = !upstreamSubmitted
+	}
 	now := time.Now()
 	if intent.RequestedAt.IsZero() {
 		intent.RequestedAt = now
 	}
 	task.Error = "任务已取消"
-	recordTaskDiagnostic(task, "cancellation", "task_cancelled", taskSubmissionOutcome(task, originalStatus == model.TaskStatusQueued), "reconcile_cancellation", nil)
+	recordTaskDiagnostic(task, "cancellation", "task_cancelled", taskSubmissionOutcome(task, notSubmitted), "reconcile_cancellation", nil)
 	intent.Diagnostic = *task.Diagnostic
-	cancelled, err := s.repo.CancelTaskIfStatus(userID, id, task.Status, now, intent)
+	var cancelled bool
+	if onQueuedCancel == nil {
+		cancelled, err = s.repo.CancelTaskIfStatus(userID, id, task.Status, now, intent)
+	} else {
+		err = s.repo.Transaction(func(repo *repository.Repository) error {
+			applied, err := repo.CancelQueuedTaskIfCurrent(task, now, intent)
+			if err != nil {
+				return err
+			}
+			if !applied {
+				return repository.ErrTaskStateConflict
+			}
+			cancelled = true
+			return onQueuedCancel(repo)
+		})
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -213,11 +282,11 @@ func (w *taskLifecycleCoordinator) cancelTaskWithIntent(_ context.Context, userI
 		}
 	} else {
 		var billingErr error
-		if !upstreamSubmitted && taskIsAudio(task, nil) {
+		if isAudio && notSubmitted {
 			// 音频只有在真正执行前才结算；排队或准备阶段取消时释放预留，
 			// 不创建退款账务，也不留下可恢复为已消费的订单。
 			billingErr = s.taskBilling().ReleaseBillingReservation(task.BillingOrderID, "任务取消且上游请求未发出；来源："+intent.Source)
-		} else if !upstreamSubmitted {
+		} else if notSubmitted {
 			billingErr = s.taskBilling().RefundBilling(task.BillingOrderID, "任务取消且尚未开始执行；来源："+intent.Source)
 		} else {
 			// running 任务可能已经发起上游调用但尚未把 request ID 写回，不能

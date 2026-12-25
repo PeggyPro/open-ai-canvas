@@ -8,6 +8,8 @@ import { canonicalGenerationMetadata } from "@/lib/canvas/generation-contract";
 import { resolveCanvasGenerationModel } from "@/lib/canvas/canvas-project-generation";
 import { withReferenceImageSize, type ImageDimensions } from "@/lib/canvas/canvas-reference-image-size";
 import { normalizeVideoDuration, normalizeVideoResolution } from "@/lib/video-generation-options";
+import { resolvedMediaConfig } from "@/lib/media-settings";
+import { videoDraftCapabilityFor } from "@/lib/model-capabilities";
 import type { CanvasAudioSettingKey } from "./canvas-audio-settings-popover";
 import type { CanvasNodeGenerationMode } from "./canvas-node-prompt-panel";
 
@@ -30,6 +32,7 @@ export function buildNodeConfig(globalConfig: AiConfig, node: CanvasNodeData, mo
     // 与 buildGenerationConfig 使用同一规则，面板显示的尺寸就是提交的尺寸。
     if (mode === "image") node = withReferenceImageSize(globalConfig, node, preferredModel, referenceImage);
     const model = resolveCompatibleModel(globalConfig, preferredModel, mode === "image" ? { ...requirements, imageSize: node.metadata?.size || globalConfig.size || defaultConfig.size } : requirements) || preferredModel;
+    const draft = mode === "video" && node.metadata?.videoDraftMode ? videoDraftCapabilityFor(globalConfig, model) : undefined;
     const defaults = resolveModelGenerationDefaults(
         globalConfig,
         model,
@@ -64,7 +67,7 @@ export function buildNodeConfig(globalConfig: AiConfig, node: CanvasNodeData, mo
             videoWatermark: globalConfig.videoWatermark || defaultConfig.videoWatermark,
         },
     );
-    return {
+    const result: AiConfig = {
         ...globalConfig,
         model,
         quality: defaults.quality ?? globalConfig.quality ?? defaultConfig.quality,
@@ -73,9 +76,12 @@ export function buildNodeConfig(globalConfig: AiConfig, node: CanvasNodeData, mo
         size: defaults.size ?? globalConfig.size ?? defaultConfig.size,
         transparentBackground: defaults.transparentBackground ?? "false",
         videoSeconds: defaults.videoSeconds ?? normalizeVideoDuration(globalConfig.videoSeconds ?? defaultConfig.videoSeconds),
-        vquality: defaults.vquality ?? normalizeVideoResolution(globalConfig.vquality || defaultConfig.vquality),
+        vquality: draft?.resolution ?? defaults.vquality ?? normalizeVideoResolution(globalConfig.vquality || defaultConfig.vquality),
+        videoDraftMode: Boolean(draft),
         videoGenerateAudio: defaults.videoGenerateAudio ?? globalConfig.videoGenerateAudio ?? defaultConfig.videoGenerateAudio,
         videoWatermark: defaults.videoWatermark ?? globalConfig.videoWatermark ?? defaultConfig.videoWatermark,
+        audioMode: node.metadata?.audioMode || "auto",
+        videoArkPrivateAssetUpload: node.metadata?.arkPrivateAssetUpload ?? globalConfig.videoArkPrivateAssetUpload ?? defaultConfig.videoArkPrivateAssetUpload,
         audioVoice: node.metadata?.audioVoice ?? globalConfig.audioVoice ?? defaultConfig.audioVoice,
         audioFormat: node.metadata?.audioFormat || globalConfig.audioFormat || defaultConfig.audioFormat,
         audioSpeed: node.metadata?.audioSpeed || globalConfig.audioSpeed || defaultConfig.audioSpeed,
@@ -94,6 +100,7 @@ export function buildNodeConfig(globalConfig: AiConfig, node: CanvasNodeData, mo
         audioEmotionCalm: node.metadata?.audioEmotionCalm || globalConfig.audioEmotionCalm || defaultConfig.audioEmotionCalm,
         count: defaults.count ?? String(node.metadata?.count || (mode === "image" ? globalConfig.canvasImageCount || globalConfig.count : globalConfig.count) || defaultConfig.count),
     };
+    return resolvedMediaConfig(result, mode);
 }
 
 export function promptPlaceholder(mode: CanvasNodeGenerationMode, hasImageContent: boolean, hasTextContent: boolean) {
@@ -112,6 +119,7 @@ export function videoConfigPatch(key: keyof AiConfig, value: string) {
 }
 
 export function audioConfigPatch(key: CanvasAudioSettingKey, value: string) {
+    if (key === "audioMode") return { audioMode: value };
     if (key === "audioVoice") return { audioVoice: value };
     if (key === "audioFormat") return { audioFormat: value };
     if (key === "audioSpeed") return { audioSpeed: value };

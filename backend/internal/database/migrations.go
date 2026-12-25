@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"yingce/backend/internal/kernel"
@@ -12,7 +13,7 @@ import (
 	"gorm.io/gorm"
 )
 
-const CurrentSchemaVersion int64 = 77
+const CurrentSchemaVersion int64 = 131
 
 const baselineSchemaChecksum = "sha256:open-ai-canvas-schema-v1-20260830"
 const schemaMigrationAppliedAtIndexChecksum = "sha256:schema-migrations-applied-at-index-v2-20260830"
@@ -37,9 +38,11 @@ const legacyWorkbenchToolsMigrationChecksum = "sha256:workbench-tools-presets-v5
 const postgresSchemaMigrationLockID int64 = 73123910420260830
 
 type SchemaStatus struct {
-	Current  int64 `json:"current"`
-	Expected int64 `json:"expected"`
-	Ready    bool  `json:"ready"`
+	Current        int64 `json:"current"`
+	Expected       int64 `json:"expected"`
+	YingceCurrent  int64 `json:"yingceCurrent"`
+	YingceExpected int64 `json:"yingceExpected"`
+	Ready          bool  `json:"ready"`
 }
 
 type schemaMigration struct {
@@ -51,11 +54,72 @@ type schemaMigration struct {
 
 func (schemaMigration) TableName() string { return "schema_migrations" }
 
+type yingceSchemaMigration schemaMigration
+
+func (yingceSchemaMigration) TableName() string { return "yingce_schema_migrations" }
+
 type migration struct {
 	version  int64
 	name     string
 	checksum string
 	apply    func(*gorm.DB) error
+}
+
+func ensureColumns(tx *gorm.DB, entity any, fields ...string) error {
+	for _, field := range fields {
+		if !tx.Migrator().HasColumn(entity, field) {
+			if err := tx.Migrator().AddColumn(entity, field); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func ensureColumnsIfTableExists(tx *gorm.DB, entity any, fields ...string) error {
+	if !tx.Migrator().HasTable(entity) {
+		return nil
+	}
+	return ensureColumns(tx, entity, fields...)
+}
+
+func ensureIndex(tx *gorm.DB, entity any, name string) error {
+	if !tx.Migrator().HasTable(entity) || tx.Migrator().HasIndex(entity, name) {
+		return nil
+	}
+	return tx.Migrator().CreateIndex(entity, name)
+}
+
+func addColumnsMigration(entity any, fields ...string) func(*gorm.DB) error {
+	return func(tx *gorm.DB) error { return ensureColumns(tx, entity, fields...) }
+}
+
+func addColumnsIfTableExistsMigration(entity any, fields ...string) func(*gorm.DB) error {
+	return func(tx *gorm.DB) error { return ensureColumnsIfTableExists(tx, entity, fields...) }
+}
+
+func migrateChannelModelLabel(tx *gorm.DB) error {
+	return ensureColumns(tx, &model.ChannelModel{}, "ChannelLabel")
+}
+
+func migrateChannelModelDescription(tx *gorm.DB) error {
+	return ensureColumns(tx, &model.ChannelModel{}, "Description")
+}
+
+func migrateChannelModelTags(tx *gorm.DB) error {
+	return ensureColumns(tx, &model.ChannelModel{}, "Tags")
+}
+
+func migrateOAuthStateAcceptedTerms(tx *gorm.DB) error {
+	return ensureColumns(tx, &model.OAuthState{}, "AcceptedTerms")
+}
+
+func migrateAPILogGenerationContent(tx *gorm.DB) error {
+	return ensureColumnsIfTableExists(tx, &model.ApiCallLog{}, "GenerationContentJSON")
+}
+
+func migrateAPILogProtocol(tx *gorm.DB) error {
+	return ensureColumns(tx, &model.ApiCallLog{}, "ProtocolPluginID", "ProtocolPluginName", "ProtocolPluginVersion", "ProtocolProviderID")
 }
 
 var schemaMigrations = []migration{
@@ -119,16 +183,7 @@ var schemaMigrations = []migration{
 	}},
 	{version: 32, name: "channel_model_tags", checksum: "sha256:channel-model-tags-v32", apply: migrateChannelModelTags},
 	{version: 33, name: "oauth_state_accepted_terms", checksum: "sha256:oauth-state-accepted-terms-v33", apply: migrateOAuthStateAcceptedTerms},
-	{version: 34, name: "task_media_recovery", checksum: "sha256:task-media-recovery-v34", apply: func(tx *gorm.DB) error {
-		for _, field := range []string{"MediaRecoveryJSON", "MediaStage"} {
-			if !tx.Migrator().HasColumn(&model.Task{}, field) {
-				if err := tx.Migrator().AddColumn(&model.Task{}, field); err != nil {
-					return err
-				}
-			}
-		}
-		return nil
-	}},
+	{version: 34, name: "task_media_recovery", checksum: "sha256:task-media-recovery-v34", apply: addColumnsMigration(&model.Task{}, "MediaRecoveryJSON", "MediaStage")},
 	{version: 35, name: "auth_notifications", checksum: authNotificationsChecksum, apply: migrateSchemaV35},
 	{version: 36, name: "cloud_agent_gemini_cache", checksum: cloudAgentGeminiCacheChecksum, apply: func(tx *gorm.DB) error {
 		return tx.AutoMigrate(&model.CloudAgentGeminiCache{})
@@ -155,30 +210,15 @@ var schemaMigrations = []migration{
 	}},
 	{version: 46, name: "skill_curation", checksum: "sha256:skill-curation-v46-20261005", apply: migrateSkillCuration},
 	{version: 47, name: "skill_curation_roots", checksum: "sha256:skill-curation-roots-v47-20261005", apply: migrateSkillCurationRoots},
-	{version: 48, name: "channel_proxy_url", checksum: "sha256:channel-proxy-url-v48-20261009", apply: func(tx *gorm.DB) error {
-		if !tx.Migrator().HasColumn(&model.ModelChannel{}, "ProxyURL") {
-			return tx.Migrator().AddColumn(&model.ModelChannel{}, "ProxyURL")
-		}
-		return nil
-	}},
-	{version: 49, name: "banner_sort_order", checksum: "sha256:banner-sort-order-v49-20261010", apply: func(tx *gorm.DB) error {
-		if !tx.Migrator().HasColumn(&model.BannerAnnouncement{}, "SortOrder") {
-			return tx.Migrator().AddColumn(&model.BannerAnnouncement{}, "SortOrder")
-		}
-		return nil
-	}},
+	{version: 48, name: "channel_proxy_url", checksum: "sha256:channel-proxy-url-v48-20261009", apply: addColumnsMigration(&model.ModelChannel{}, "ProxyURL")},
+	{version: 49, name: "banner_sort_order", checksum: "sha256:banner-sort-order-v49-20261010", apply: addColumnsMigration(&model.BannerAnnouncement{}, "SortOrder")},
 	{version: 50, name: "canvas_mutation_receipts", checksum: "sha256:canvas-mutation-receipts-v50-20261011", apply: func(tx *gorm.DB) error {
 		return tx.AutoMigrate(&model.CanvasMutationReceipt{})
 	}},
 	{version: 51, name: "personal_profile_security", checksum: "sha256:personal-profile-security-v51-20261012", apply: func(tx *gorm.DB) error {
 		return tx.AutoMigrate(&model.User{}, &model.AuthSession{}, &model.OAuthState{}, &model.AuthVerification{}, &model.UserAvatar{})
 	}},
-	{version: 52, name: "user_avatar_presets", checksum: "sha256:user-avatar-presets-v52-20261012", apply: func(tx *gorm.DB) error {
-		if tx.Migrator().HasColumn(&model.User{}, "AvatarPreset") {
-			return nil
-		}
-		return tx.Migrator().AddColumn(&model.User{}, "AvatarPreset")
-	}},
+	{version: 52, name: "user_avatar_presets", checksum: "sha256:user-avatar-presets-v52-20261012", apply: addColumnsMigration(&model.User{}, "AvatarPreset")},
 	{version: 53, name: "user_login_logs", checksum: "sha256:user-login-logs-v53", apply: func(tx *gorm.DB) error {
 		return tx.AutoMigrate(&model.LoginLog{})
 	}},
@@ -186,15 +226,10 @@ var schemaMigrations = []migration{
 		return tx.AutoMigrate(&model.WorkbenchTool{}, &model.WorkbenchPreset{}, &model.Task{})
 	}},
 	{version: 55, name: "provider_catalog_source", checksum: "sha256:provider-catalog-source-v55", apply: func(tx *gorm.DB) error {
-		if !tx.Migrator().HasColumn(&model.ModelChannel{}, "CatalogProviderID") {
-			if err := tx.Migrator().AddColumn(&model.ModelChannel{}, "CatalogProviderID"); err != nil {
-				return err
-			}
+		if err := ensureColumns(tx, &model.ModelChannel{}, "CatalogProviderID"); err != nil {
+			return err
 		}
-		if !tx.Migrator().HasColumn(&model.ChannelModel{}, "CatalogModelKey") {
-			return tx.Migrator().AddColumn(&model.ChannelModel{}, "CatalogModelKey")
-		}
-		return nil
+		return ensureColumns(tx, &model.ChannelModel{}, "CatalogModelKey")
 	}},
 	{version: 56, name: "sql_perf_indexes", checksum: "sha256:sql-perf-indexes-v56-20261016", apply: migrateSchemaV56},
 	{version: 57, name: "canvas_multi_session_sync", checksum: "sha256:canvas-multi-session-sync-v57", apply: migrateCanvasCollaboration},
@@ -208,40 +243,16 @@ var schemaMigrations = []migration{
 	{version: 61, name: "drama_production", checksum: "sha256:drama-production-v61-20261024", apply: func(tx *gorm.DB) error {
 		return tx.AutoMigrate(&model.DramaProduction{}, &model.DramaCast{}, &model.DramaEpisode{}, &model.DramaShot{}, &model.DramaTake{}, &model.DramaJob{})
 	}},
-	{version: 62, name: "drama_shot_segments", checksum: "sha256:drama-shot-segments-v62-20261024", apply: func(tx *gorm.DB) error {
-		// 镜头级视频模型已随 v67 移到剧情段，这里只补仍存在的列。
-		for _, field := range []string{"SegmentIndex", "SegmentTitle"} {
-			if !tx.Migrator().HasColumn(&model.DramaShot{}, field) {
-				if err := tx.Migrator().AddColumn(&model.DramaShot{}, field); err != nil {
-					return err
-				}
-			}
-		}
-		return nil
-	}},
-	{version: 63, name: "drama_job_attempts", checksum: "sha256:drama-job-attempts-v63-20261024", apply: func(tx *gorm.DB) error {
-		if tx.Migrator().HasColumn(&model.DramaJob{}, "AttemptsJSON") {
-			return nil
-		}
-		return tx.Migrator().AddColumn(&model.DramaJob{}, "AttemptsJSON")
-	}},
+	// 镜头级视频模型已随 v67 移到剧情段，这里只补仍存在的列。
+	{version: 62, name: "drama_shot_segments", checksum: "sha256:drama-shot-segments-v62-20261024", apply: addColumnsMigration(&model.DramaShot{}, "SegmentIndex", "SegmentTitle")},
+	{version: 63, name: "drama_job_attempts", checksum: "sha256:drama-job-attempts-v63-20261024", apply: addColumnsMigration(&model.DramaJob{}, "AttemptsJSON")},
 	{version: 64, name: "drama_media_release", checksum: "sha256:drama-media-release-v64-20261024", apply: func(tx *gorm.DB) error {
-		if !tx.Migrator().HasColumn(&model.DramaProduction{}, "AssetsReleased") {
-			if err := tx.Migrator().AddColumn(&model.DramaProduction{}, "AssetsReleased"); err != nil {
-				return err
-			}
+		if err := ensureColumns(tx, &model.DramaProduction{}, "AssetsReleased"); err != nil {
+			return err
 		}
-		if !tx.Migrator().HasColumn(&model.DramaEpisode{}, "MediaReleased") {
-			return tx.Migrator().AddColumn(&model.DramaEpisode{}, "MediaReleased")
-		}
-		return nil
+		return ensureColumns(tx, &model.DramaEpisode{}, "MediaReleased")
 	}},
-	{version: 65, name: "drama_shot_transition", checksum: "sha256:drama-shot-transition-v65-20261025", apply: func(tx *gorm.DB) error {
-		if tx.Migrator().HasColumn(&model.DramaShot{}, "Transition") {
-			return nil
-		}
-		return tx.Migrator().AddColumn(&model.DramaShot{}, "Transition")
-	}},
+	{version: 65, name: "drama_shot_transition", checksum: "sha256:drama-shot-transition-v65-20261025", apply: addColumnsMigration(&model.DramaShot{}, "Transition")},
 	{version: 66, name: "drama_prompt_overrides", checksum: "sha256:drama-prompt-overrides-v66-20261025", apply: func(tx *gorm.DB) error {
 		// 镜头级提示词改写已在 v67 移除，这里只建剧情段表。
 		return tx.AutoMigrate(&model.DramaSegment{})
@@ -257,23 +268,530 @@ var schemaMigrations = []migration{
 	}},
 	{version: 71, name: "drama_segment_mode", checksum: "sha256:drama-segment-mode-v71-20261026", apply: migrateDramaSegmentMode},
 	{version: 72, name: "referral_center", checksum: "sha256:referral-center-v72-20261027", apply: migrateReferralCenter},
-	{version: 73, name: "drama_episode_source_format", checksum: "sha256:drama-episode-source-format-v73-20261027", apply: func(tx *gorm.DB) error {
-		// 旧集没有素材类型，空串按小说原文处理。
-		if tx.Migrator().HasColumn(&model.DramaEpisode{}, "SourceFormat") {
-			return nil
-		}
-		return tx.Migrator().AddColumn(&model.DramaEpisode{}, "SourceFormat")
-	}},
-	{version: 74, name: "drama_segment_references", checksum: "sha256:drama-segment-references-v74-20261027", apply: func(tx *gorm.DB) error {
-		// 空串表示按镜头自动取参考图，旧段保持原行为。
-		if tx.Migrator().HasColumn(&model.DramaSegment{}, "ReferenceCastIDsJSON") {
-			return nil
-		}
-		return tx.Migrator().AddColumn(&model.DramaSegment{}, "ReferenceCastIDsJSON")
-	}},
+	// 旧集没有素材类型，空串按小说原文处理。
+	{version: 73, name: "drama_episode_source_format", checksum: "sha256:drama-episode-source-format-v73-20261027", apply: addColumnsMigration(&model.DramaEpisode{}, "SourceFormat")},
+	// 空串表示按镜头自动取参考图，旧段保持原行为。
+	{version: 74, name: "drama_segment_references", checksum: "sha256:drama-segment-references-v74-20261027", apply: addColumnsMigration(&model.DramaSegment{}, "ReferenceCastIDsJSON")},
 	{version: 75, name: "user_groups_pricing_currency", checksum: "sha256:user-groups-pricing-currency-v75-20261028", apply: migrateUserGroupsPricingCurrency},
 	{version: 76, name: "agent_memory_document_skill_discovery", checksum: "sha256:agent-memory-document-skill-discovery-v76-20261028", apply: migrateAgentMemoryDocumentSkillDiscovery},
 	{version: 77, name: "agent_memory_document_columns", checksum: "sha256:agent-memory-document-columns-v77-20261028", apply: migrateAgentMemoryDocumentColumns},
+	{version: 78, name: "drama_cast_voice_looks", checksum: "sha256:drama-cast-voice-looks-v78-20261101", apply: migrateDramaCastVoiceLooks},
+	{version: 79, name: "ecommerce_agent_and_knowledge", checksum: "sha256:ecommerce-agent-and-knowledge-v79-20261101", apply: migrateEcommerceFeature},
+	{version: 80, name: "payment_order_charge_method", checksum: "sha256:payment-order-charge-method-v80-20261104", apply: migratePaymentOrderChargeMethod},
+	{version: 81, name: "ark_portrait_assets", checksum: "sha256:ark-portrait-assets-v81-20261104", apply: func(tx *gorm.DB) error {
+		// 方舟真人认证会话、用户真人素材组与组内素材；只建新表，不改写可信素材绑定。
+		return tx.AutoMigrate(&model.ArkPortraitSession{}, &model.ArkPortraitGroup{}, &model.ArkPortraitAsset{})
+	}},
+	{version: 82, name: "token_cache_write_price", checksum: "sha256:token-cache-write-price-v82-20261105", apply: migrateTokenCacheWritePrice},
+	{version: 83, name: "skill_admin_edits", checksum: "sha256:skill-admin-edits-v83-20261105", apply: migrateSkillAdminEdits},
+	{version: 84, name: "token_price_rules", checksum: "sha256:token-price-rules-v84-20261105", apply: migrateTokenPriceRules},
+	{version: 85, name: "pose_library", checksum: "sha256:pose-library-v85-20261105", apply: func(tx *gorm.DB) error {
+		// 站点级姿势库：来源署名与参考图条目，只建新表；图片文件在数据目录 pose-library/ 下。
+		return tx.AutoMigrate(&model.PoseLibrarySource{}, &model.PoseLibraryItem{})
+	}},
+	{version: 86, name: "ark_asset_groups", checksum: "sha256:ark-asset-groups-v86-20261105", apply: migrateArkAssetGroups},
+	{version: 87, name: "inspiration_feed", checksum: "sha256:inspiration-feed-v87-20261105", apply: func(tx *gorm.DB) error {
+		// 灵感上新：定时同步的上游灵感条目，只建新表；开关与同步记录存 system_settings。
+		return tx.AutoMigrate(&model.InspirationFeedEntry{})
+	}},
+	{version: 88, name: "reference_video_billing", checksum: "sha256:reference-video-billing-v88-20261106", apply: migrateReferenceVideoBilling},
+	{version: 89, name: "reference_video_cost_price", checksum: "sha256:reference-video-cost-price-v89-20261106", apply: migrateReferenceVideoCostPrice},
+	// 草稿的创建页表单；旧作品为空串，草稿只能在制作台开工，不能回到创建页。
+	{version: 90, name: "drama_draft_form", checksum: "sha256:drama-draft-form-v90-20261106", apply: addColumnsIfTableExistsMigration(&model.DramaProduction{}, "DraftJSON")},
+	{version: 91, name: "email_logs_and_notifications", checksum: "sha256:email-logs-and-notifications-v91-20261106", apply: func(tx *gorm.DB) error {
+		// 邮件发送记录与用户邮件订阅（消费日报，默认关闭）；只建新表。
+		return tx.AutoMigrate(&model.EmailLog{}, &model.UserNotificationSetting{})
+	}},
+	{version: 92, name: "drama_reference_controls", checksum: "sha256:drama-reference-controls-v92", apply: func(tx *gorm.DB) error {
+		if err := ensureColumnsIfTableExists(tx, &model.DramaCast{}, "ImagePrompt"); err != nil {
+			return err
+		}
+		return ensureColumnsIfTableExists(tx, &model.DramaSegment{}, "ReferenceImagesJSON", "AudioCastIDsJSON")
+	}},
+	{version: 93, name: "ecommerce_round_history", checksum: "sha256:ecommerce-round-history-v93-20261109", apply: func(tx *gorm.DB) error {
+		// Additive only: a new table plus a nullable pointer column. Existing
+		// projects stay readable and are converted lazily on their next save.
+		if err := tx.AutoMigrate(&model.EcommerceProject{}, &model.EcommerceRound{}); err != nil {
+			return err
+		}
+		return nil
+	}},
+	{version: 94, name: "drama_cast_styles_import", checksum: "sha256:drama-cast-styles-import-v94", apply: migrateDramaCastStylesImport},
+	{version: 95, name: "ark_private_asset_binding_identity", checksum: "sha256:ark-private-asset-binding-identity-v95", apply: migrateArkPrivateAssetBindingIdentity},
+	{version: 96, name: "canvas_unified_text_nodes", checksum: canvasNodeModelChecksum, apply: migrateCanvasNodeModel},
+	{version: 97, name: "channel_websites", checksum: "sha256:channel-websites-v97-20261110", apply: migrateChannelWebsites},
+	{version: 98, name: "api_log_generation_content", checksum: "sha256:api-log-generation-content-v98", apply: migrateAPILogGenerationContent},
+	{version: 99, name: "site_traffic_events", checksum: "sha256:site-traffic-events-v99-20261111", apply: func(tx *gorm.DB) error {
+		return tx.AutoMigrate(&model.SiteTrafficEvent{})
+	}},
+	{version: 100, name: "agent_mcp_connections", checksum: "sha256:agent-mcp-connections-v100", apply: migrateAgentMCP},
+	{version: 101, name: "creation_conversation_history", checksum: "sha256:creation-conversation-history-v101", apply: func(tx *gorm.DB) error {
+		return tx.AutoMigrate(&model.CreationConversation{}, &model.CreationConversationMessage{}, &model.CreationConversationResource{})
+	}},
+	{version: 102, name: "wechat_oauth", checksum: "sha256:wechat-oauth-v102", apply: addColumnsIfTableExistsMigration(&model.OAuthState{}, "Purpose", "ClientID", "ProfileJSON")},
+	{version: 103, name: "mcp_tenant_boundaries", checksum: "sha256:mcp-tenant-boundaries-v103", apply: migrateMCPTenantBoundaries},
+	{version: 104, name: "agent_storage_limits", checksum: "sha256:agent-storage-limits-v104", apply: migrateAgentStorageLimits},
+	{version: 105, name: "image_usage_billing", checksum: "sha256:image-usage-billing-v105", apply: migrateImageUsageBilling},
+	{version: 106, name: "team_workspaces", checksum: "sha256:team-workspaces-v106", apply: migrateTeamWorkspaces},
+	{version: 107, name: "company_workgroups", checksum: "sha256:company-workgroups-v107", apply: func(tx *gorm.DB) error {
+		return tx.AutoMigrate(&model.Team{})
+	}},
+	{version: 108, name: "shared_workspace_content", checksum: "sha256:shared-workspace-content-v108", apply: migrateSharedWorkspaceContent},
+	{version: 109, name: "model_protocol_releases", checksum: "sha256:model-protocol-releases-v109", apply: func(tx *gorm.DB) error {
+		for _, column := range []struct {
+			entity any
+			name   string
+		}{{&model.ChannelModel{}, "ProtocolRelease"}, {&model.Task{}, "ProtocolBindingJSON"}, {&model.RouteAttempt{}, "ProtocolBindingJSON"}} {
+			if err := ensureColumnsIfTableExists(tx, column.entity, column.name); err != nil {
+				return err
+			}
+		}
+		return ensureIndex(tx, &model.ChannelModel{}, "ProtocolRelease")
+	}},
+	{version: 110, name: "cloud_agent_history_archives", checksum: "sha256:cloud-agent-history-archives-v110-20261123", apply: func(tx *gorm.DB) error {
+		if err := tx.AutoMigrate(&model.CloudAgentExecution{}, &model.CloudAgentHistoryArchive{}); err != nil {
+			return err
+		}
+		return reconcileAgentStorageUsage(tx)
+	}},
+	{version: 111, name: "redeem_batch_limits_and_capability_pools", checksum: "sha256:redeem-batch-limits-and-capability-pools-v111-20261125", apply: migrateRedeemBatchLimitsAndCapabilityPools},
+	{version: 112, name: "drama_cast_category", checksum: "sha256:drama-cast-category-v112", apply: addColumnsIfTableExistsMigration(&model.DramaCast{}, "Category")},
+	{version: 113, name: "drama_episode_rewrite_review", checksum: "sha256:drama-episode-rewrite-review-v113", apply: func(tx *gorm.DB) error {
+		if err := ensureColumns(tx, &model.DramaEpisode{}, "RewriteReviewRequired"); err != nil {
+			return err
+		}
+		return ensureColumns(tx, &model.DramaJob{}, "RunWhilePaused")
+	}},
+	{version: 114, name: "api_log_protocol_snapshot", checksum: "sha256:api-log-protocol-snapshot-v114", apply: migrateAPILogProtocol},
+	{version: 115, name: "drama_episode_novel_dialogue_mode", checksum: "sha256:drama-episode-novel-dialogue-mode-v115", apply: addColumnsMigration(&model.DramaEpisode{}, "NovelDialogueMode")},
+	{version: 116, name: "drama_episode_source_windows", checksum: "sha256:drama-episode-source-windows-v116", apply: addColumnsMigration(&model.DramaEpisode{}, "SourceWindowsJSON")},
+	{version: 117, name: "drama_settings_presets", checksum: "sha256:drama-settings-presets-v117", apply: func(tx *gorm.DB) error {
+		return tx.AutoMigrate(&model.DramaSettingsPreset{})
+	}},
+	{version: 118, name: "drama_video_edit_points", checksum: "sha256:drama-video-edit-points-v118", apply: func(tx *gorm.DB) error {
+		if err := ensureColumns(tx, &model.DramaSegment{}, "PromptContentDurationMs", "VideoContentDurationMs"); err != nil {
+			return err
+		}
+		return ensureColumns(tx, &model.DramaTake{}, "ContentDurationMs")
+	}},
+	{version: 119, name: "creative_mcp_market_templates", checksum: "sha256:creative-mcp-market-templates-v119", apply: seedCreativeMCPMarketTemplates},
+	{version: 120, name: "drama_batch_pipeline", checksum: "sha256:drama-batch-pipeline-v120", apply: func(tx *gorm.DB) error {
+		for _, change := range []struct {
+			entity any
+			fields []string
+		}{
+			{&model.DramaJob{}, []string{"AutoRetry", "RetryLimit", "NextRetryAt"}},
+			{&model.DramaEpisode{}, []string{"Passthrough"}},
+			{&model.DramaShot{}, []string{"SourceNumber", "DeleteAfter"}},
+			{&model.DramaSegment{}, []string{"ReferenceOrderJSON"}},
+		} {
+			if err := ensureColumns(tx, change.entity, change.fields...); err != nil {
+				return err
+			}
+		}
+		return ensureIndex(tx, &model.DramaShot{}, "DeleteAfter")
+	}},
+	{version: 121, name: "discover_canvases", checksum: "sha256:discover-canvases-v121-20261205", apply: func(tx *gorm.DB) error {
+		return tx.AutoMigrate(&model.DiscoverCanvas{}, &model.DiscoverCanvasLike{}, &model.DiscoverCanvasClone{})
+	}},
+	{version: 122, name: "resource_objects", checksum: "sha256:resource-objects-v122", apply: migrateResourceObjects},
+	{version: 123, name: "canvas_transfer", checksum: "sha256:canvas-transfer-v123", apply: migrateCanvasTransfer},
+	{version: 124, name: "task_resource_references", checksum: "sha256:task-resource-references-v124", apply: migrateTaskResourceReferences},
+	{version: 125, name: "payment_reconciliation_bill_import", checksum: "sha256:payment-reconciliation-bill-import-v125", apply: migratePaymentReconciliationBillImport},
+	{version: 126, name: "database_backup_jobs", checksum: "sha256:database-backup-jobs-v126", apply: func(tx *gorm.DB) error {
+		return tx.AutoMigrate(&model.DatabaseBackup{})
+	}},
+	{version: 127, name: "drama_episode_warnings", checksum: "sha256:drama-episode-warnings-v127", apply: addColumnsMigration(&model.DramaEpisode{}, "Warning")},
+	{version: 128, name: "yingce_bridge_local_execution", checksum: "sha256:yingce-bridge-local-execution-v128", apply: func(tx *gorm.DB) error {
+		return tx.AutoMigrate(
+			&model.BridgeDevice{},
+			&model.BridgePairingSession{},
+			&model.BridgeCapabilitySnapshot{},
+			&model.BridgeJob{},
+			&model.BridgeJobAttempt{},
+			&model.BridgeControlOutbox{},
+			&model.BridgeJobEvent{},
+		)
+	}},
+	{version: 129, name: "yingce_bridge_m2_orchestration", checksum: "sha256:yingce-bridge-m2-orchestration-v129", apply: func(tx *gorm.DB) error {
+		if err := ensureColumns(tx, &model.BridgeDevice{}, "RolesJSON", "TagsJSON", "Description", "MaxConcurrency"); err != nil {
+			return err
+		}
+		if err := ensureColumns(tx, &model.BridgeJob{}, "ProgressPct", "ProgressMessage", "InputArtifactsJSON", "OutputArtifactsJSON"); err != nil {
+			return err
+		}
+		return tx.AutoMigrate(&model.BridgeArtifact{}, &model.BridgeSessionGrant{})
+	}},
+	{version: 131, name: "upload_reservation_cross_limit", checksum: "sha256:upload-reservation-cross-limit-v131-20261223", apply: func(tx *gorm.DB) error {
+		if !tx.Migrator().HasTable(&model.UploadReservation{}) {
+			if err := tx.AutoMigrate(&model.UploadReservation{}); err != nil {
+				return err
+			}
+		} else {
+			for _, field := range []string{"Kind", "AllowCrossLimit"} {
+				if !tx.Migrator().HasColumn(&model.UploadReservation{}, field) {
+					if err := tx.Migrator().AddColumn(&model.UploadReservation{}, field); err != nil {
+						return err
+					}
+				}
+			}
+		}
+		return tx.AutoMigrate(&model.UploadStorageLock{})
+	}},
+}
+
+func migratePaymentReconciliationBillImport(tx *gorm.DB) error {
+	for _, change := range []struct {
+		entity any
+		fields []string
+	}{
+		{&model.PaymentReconciliationRun{}, []string{"BillImportedAt", "AttemptID"}},
+		{&model.PaymentReconciliationItem{}, []string{"ProviderPaidAt", "CheckedAt"}},
+	} {
+		if !tx.Migrator().HasTable(change.entity) {
+			if err := tx.AutoMigrate(change.entity); err != nil {
+				return err
+			}
+			continue
+		}
+		if err := ensureColumns(tx, change.entity, change.fields...); err != nil {
+			return err
+		}
+	}
+	// These external identifiers are never used as database lookup keys.
+	if err := tx.Exec("DROP INDEX IF EXISTS idx_payment_reconciliation_items_merchant_order_no").Error; err != nil {
+		return err
+	}
+	if err := tx.Exec("DROP INDEX IF EXISTS idx_payment_reconciliation_items_provider_trade_no").Error; err != nil {
+		return err
+	}
+	if tx.Dialector.Name() != "postgres" {
+		return nil
+	}
+	return tx.Exec(`ALTER TABLE payment_reconciliation_items
+		ALTER COLUMN merchant_order_no TYPE text,
+		ALTER COLUMN provider_trade_no TYPE text,
+		ALTER COLUMN currency TYPE text`).Error
+}
+
+func migrateRedeemBatchLimitsAndCapabilityPools(tx *gorm.DB) error {
+	for _, change := range []struct {
+		entity  any
+		columns []string
+	}{
+		{&model.RedeemBatch{}, []string{"one_per_user", "allowed_capability"}},
+		{&model.CreditAccount{}, []string{"image_available_microcredits", "image_reserved_microcredits", "video_available_microcredits", "video_reserved_microcredits"}},
+		{&model.BillingOrder{}, []string{"image_reserved_microcredits", "video_reserved_microcredits", "image_actual_microcredits", "video_actual_microcredits"}},
+	} {
+		if !tx.Migrator().HasTable(change.entity) {
+			if err := tx.AutoMigrate(change.entity); err != nil {
+				return err
+			}
+			continue
+		}
+		if err := ensureColumns(tx, change.entity, change.columns...); err != nil {
+			return err
+		}
+	}
+	if !tx.Migrator().HasTable(&model.RedeemCode{}) {
+		return tx.AutoMigrate(&model.RedeemCode{})
+	}
+	return ensureIndex(tx, &model.RedeemCode{}, "idx_redeem_codes_batch_status_user")
+}
+
+// migrateReferenceVideoCostPrice 为价格档成本和账单成本快照增加带参考视频的成本价。
+// 新列 NOT NULL DEFAULT 0，旧订单的成本口径不变。版本 88 自动开启参考视频计费的全 Token 视频模型，
+// 挂参考视频的订单从此按带参考视频成本价记成本：这些 Token 档把带参考视频成本价回填为现有成本价，
+// 否则升级后这类订单的成本会记成 0，直到管理员重新保存模型。
+func migrateReferenceVideoCostPrice(tx *gorm.DB) error {
+	columns := []string{"cost_reference_video_unit_price_microcredits", "cost_reference_video_output_token_price_microcredits"}
+	for _, entity := range []any{&model.ChannelModelPriceTier{}, &model.BillingOrder{}} {
+		if err := ensureColumnsIfTableExists(tx, entity, columns...); err != nil {
+			return err
+		}
+	}
+	if !tx.Migrator().HasTable(&model.ChannelModel{}) || !tx.Migrator().HasTable(&model.ChannelModelPriceTier{}) {
+		return nil
+	}
+	enabled := tx.Model(&model.ChannelModel{}).Select("id").Where("capability = ? AND reference_video_billing = ?", "video", true)
+	return tx.Model(&model.ChannelModelPriceTier{}).
+		Where("billing_mode = ? AND channel_model_id IN (?) AND cost_reference_video_output_token_price_microcredits = ?", "token", enabled, 0).
+		Update("cost_reference_video_output_token_price_microcredits", gorm.Expr("cost_output_token_price_microcredits")).Error
+}
+
+// migrateReferenceVideoBilling 增加视频模型的“参考视频计费”开关、价格档的带参考视频价格和账单的参考视频快照。
+// 开关默认关闭；只有已经全部按 Token 计费的视频模型开启开关，并把带参考视频的 Token 价格填成现价，
+// 这些模型原本就把参考视频计入公式用量，迁移后扣费结果不变。含按秒价格档的模型保持关闭，
+// 避免按秒订单因计入参考视频秒数而悄悄涨价。
+func migrateReferenceVideoBilling(tx *gorm.DB) error {
+	for _, target := range []struct {
+		entity  any
+		columns []string
+	}{
+		{&model.ChannelModel{}, []string{"reference_video_billing"}},
+		{&model.ChannelModelPriceTier{}, []string{"reference_video_unit_price_microcredits", "reference_video_output_token_price_microcredits"}},
+		{&model.BillingOrder{}, []string{"reference_video_count", "reference_video_millis", "reference_video_billed"}},
+	} {
+		if err := ensureColumnsIfTableExists(tx, target.entity, target.columns...); err != nil {
+			return err
+		}
+	}
+	if !tx.Migrator().HasTable(&model.ChannelModel{}) || !tx.Migrator().HasTable(&model.ChannelModelPriceTier{}) {
+		return nil
+	}
+	var tokenModelIDs, perSecondModelIDs []string
+	if err := tx.Model(&model.ChannelModelPriceTier{}).Where("billing_mode = ?", "token").Distinct().Pluck("channel_model_id", &tokenModelIDs).Error; err != nil {
+		return err
+	}
+	if err := tx.Model(&model.ChannelModelPriceTier{}).Where("billing_mode = ?", "per_second").Distinct().Pluck("channel_model_id", &perSecondModelIDs).Error; err != nil {
+		return err
+	}
+	excluded := make(map[string]bool, len(perSecondModelIDs))
+	for _, id := range perSecondModelIDs {
+		excluded[id] = true
+	}
+	candidates := make([]string, 0, len(tokenModelIDs))
+	for _, id := range tokenModelIDs {
+		if !excluded[id] {
+			candidates = append(candidates, id)
+		}
+	}
+	if len(candidates) == 0 {
+		return nil
+	}
+	var videoModelIDs []string
+	if err := tx.Model(&model.ChannelModel{}).Where("capability = ? AND id IN ?", "video", candidates).Pluck("id", &videoModelIDs).Error; err != nil {
+		return err
+	}
+	if len(videoModelIDs) == 0 {
+		return nil
+	}
+	if err := tx.Model(&model.ChannelModel{}).Where("id IN ?", videoModelIDs).Update("reference_video_billing", true).Error; err != nil {
+		return err
+	}
+	return tx.Model(&model.ChannelModelPriceTier{}).Where("billing_mode = ? AND channel_model_id IN ?", "token", videoModelIDs).
+		Update("reference_video_output_token_price_microcredits", gorm.Expr("output_token_price_microcredits")).Error
+}
+
+// migrateArkAssetGroups 把方舟真人素材库扩展为真人 / 虚拟 / 版权 IP 三类素材组：
+//   - 会话、素材组、素材补列；旧素材组均为用户自建的真人组，旧素材无需审核。
+//   - 新建平台素材组授权表。
+//   - 设置 JSON 的 portraitEnabled 改名为 realEnabled，保留管理员已开放的状态。
+//   - 由旧版「加入素材库」写入的真人素材（metadata.source=ark-portrait）转为方舟认证分类，
+//     并删除已废弃的手动 portraitCertified 标记。
+func migrateArkAssetGroups(tx *gorm.DB) error {
+	for _, target := range []struct {
+		entity  any
+		columns []string
+	}{
+		{&model.ArkPortraitSession{}, []string{"scope", "description", "billing_order_id"}},
+		{&model.ArkPortraitGroup{}, []string{"kind", "scope", "description", "grant_all", "authorized_at", "expires_at", "billing_order_id"}},
+		{&model.ArkPortraitAsset{}, []string{"library_asset_id", "reviewed_by", "reviewed_at"}},
+	} {
+		if !tx.Migrator().HasTable(target.entity) {
+			continue
+		}
+		for _, column := range target.columns {
+			if tx.Migrator().HasColumn(target.entity, column) {
+				continue
+			}
+			if err := tx.Migrator().AddColumn(target.entity, column); err != nil {
+				return fmt.Errorf("补充方舟素材列 %s：%w", column, err)
+			}
+		}
+	}
+	for _, index := range []struct {
+		entity any
+		field  string
+	}{
+		{&model.ArkPortraitGroup{}, "Kind"},
+		{&model.ArkPortraitGroup{}, "Scope"},
+		{&model.ArkPortraitAsset{}, "LibraryAssetID"},
+	} {
+		if !tx.Migrator().HasTable(index.entity) || tx.Migrator().HasIndex(index.entity, index.field) {
+			continue
+		}
+		if err := tx.Migrator().CreateIndex(index.entity, index.field); err != nil {
+			return fmt.Errorf("创建方舟素材索引 %s：%w", index.field, err)
+		}
+	}
+	if err := tx.AutoMigrate(&model.ArkPortraitGroupGrant{}); err != nil {
+		return fmt.Errorf("创建方舟素材组授权表：%w", err)
+	}
+	if err := migrateArkPortraitSettingKey(tx); err != nil {
+		return err
+	}
+	return migrateArkPortraitLibraryAssets(tx)
+}
+
+func migrateArkPortraitSettingKey(tx *gorm.DB) error {
+	if !tx.Migrator().HasTable(&model.SystemSetting{}) {
+		return nil
+	}
+	var setting model.SystemSetting
+	err := tx.Where("key = ?", "ark_private_assets").Limit(1).Find(&setting).Error
+	if err != nil {
+		return fmt.Errorf("读取方舟素材库配置：%w", err)
+	}
+	if setting.Key == "" || strings.TrimSpace(setting.ValueJSON) == "" {
+		return nil
+	}
+	var value map[string]any
+	if err := json.Unmarshal([]byte(setting.ValueJSON), &value); err != nil {
+		return fmt.Errorf("解析方舟素材库配置：%w", err)
+	}
+	legacy, ok := value["portraitEnabled"]
+	if !ok {
+		return nil
+	}
+	if _, exists := value["realEnabled"]; !exists {
+		value["realEnabled"] = legacy
+	}
+	delete(value, "portraitEnabled")
+	encoded, err := json.Marshal(value)
+	if err != nil {
+		return err
+	}
+	return tx.Model(&model.SystemSetting{}).Where("key = ?", setting.Key).Update("value_json", string(encoded)).Error
+}
+
+func migrateArkPortraitLibraryAssets(tx *gorm.DB) error {
+	if !tx.Migrator().HasTable(&model.Asset{}) {
+		return nil
+	}
+	var assets []model.Asset
+	if err := tx.Where("payload_json LIKE ?", `%portraitCertified%`).Find(&assets).Error; err != nil {
+		return fmt.Errorf("读取旧人像认证素材：%w", err)
+	}
+	now := time.Now().UTC()
+	for _, asset := range assets {
+		var payload map[string]any
+		if err := json.Unmarshal([]byte(asset.PayloadJSON), &payload); err != nil {
+			// 无法解析的历史记录保持原样，交给现有坏数据隔离逻辑。
+			continue
+		}
+		if _, ok := payload["portraitCertified"]; !ok {
+			continue
+		}
+		delete(payload, "portraitCertified")
+		category := asset.Category
+		metadata, _ := payload["metadata"].(map[string]any)
+		arkAssetID, _ := payload["arkAssetId"].(string)
+		if source, _ := metadata["source"].(string); source == "ark-portrait" && strings.TrimSpace(arkAssetID) != "" && asset.Kind == "image" {
+			certifiedAt := asset.UpdatedAt
+			if certifiedAt.IsZero() {
+				certifiedAt = now
+			}
+			certification := map[string]any{"kind": "real", "scope": "user", "certifiedAt": certifiedAt.UTC().Format(time.RFC3339Nano), "previousCategory": string(asset.Category)}
+			if arkGroupID, _ := metadata["arkPortraitGroupId"].(string); arkGroupID != "" {
+				certification["arkGroupId"] = arkGroupID
+			}
+			var portrait model.ArkPortraitAsset
+			if tx.Migrator().HasTable(&model.ArkPortraitAsset{}) {
+				if err := tx.Where("user_id = ? AND ark_asset_id = ?", asset.UserID, strings.TrimSpace(arkAssetID)).Limit(1).Find(&portrait).Error; err != nil {
+					return fmt.Errorf("读取方舟真人素材：%w", err)
+				}
+			}
+			if portrait.ID != "" {
+				certification["portraitAssetId"] = portrait.ID
+				certification["groupId"] = portrait.GroupID
+				if portrait.LibraryAssetID == "" {
+					if err := tx.Model(&model.ArkPortraitAsset{}).Where("id = ?", portrait.ID).Update("library_asset_id", asset.ID).Error; err != nil {
+						return fmt.Errorf("关联方舟真人素材：%w", err)
+					}
+				}
+			}
+			payload["arkCertification"] = certification
+			payload["category"] = string(model.AssetCategoryArk)
+			category = model.AssetCategoryArk
+		}
+		payload["updatedAt"] = now.Format(time.RFC3339Nano)
+		encoded, err := json.Marshal(payload)
+		if err != nil {
+			return err
+		}
+		if err := tx.Model(&model.Asset{}).Where("id = ? AND user_id = ?", asset.ID, asset.UserID).Updates(map[string]any{"payload_json": string(encoded), "category": category, "updated_at": now}).Error; err != nil {
+			return fmt.Errorf("更新旧人像认证素材：%w", err)
+		}
+	}
+	return nil
+}
+
+// migrateTokenPriceRules 为 Token 价格档增加分时与上下文规则，为订单增加规则快照与命中序号。
+// 旧价格档规则为空且关闭，旧订单快照为空串，结算仍只用基础 Token 单价。
+func migrateTokenPriceRules(tx *gorm.DB) error {
+	if err := ensureColumnsIfTableExists(tx, &model.ChannelModelPriceTier{}, "token_price_rules_enabled", "token_price_rules"); err != nil {
+		return err
+	}
+	return ensureColumnsIfTableExists(tx, &model.BillingOrder{}, "token_price_rules_json", "token_price_rule")
+}
+
+// migrateSkillAdminEdits 为技能增加管理员修改时间。旧技能两列为空，内置技能启动同步和 GitHub 同步行为不变。
+func migrateSkillAdminEdits(tx *gorm.DB) error {
+	return ensureColumnsIfTableExists(tx, &model.Skill{}, "admin_info_edited_at", "admin_content_edited_at")
+}
+
+// migrateTokenCacheWritePrice 为文本 Token 定价增加缓存写入单价，为调用日志和账单增加缓存写入用量。
+// 新列都是 NOT NULL DEFAULT 0：旧价格档和旧账单的缓存写入不单独收费，结算结果不变。
+func migrateTokenCacheWritePrice(tx *gorm.DB) error {
+	for _, target := range []struct {
+		entity  any
+		columns []string
+	}{
+		{&model.ChannelModel{}, []string{"cache_write_token_price_microcredits"}},
+		{&model.ChannelModelPriceTier{}, []string{"cache_write_token_price_microcredits", "cost_cache_write_token_price_microcredits"}},
+		{&model.BillingOrder{}, []string{"cache_write_token_price_microcredits", "cost_cache_write_token_price_microcredits", "cache_write_tokens"}},
+		{&model.LogicalModel{}, []string{"cache_write_price_microcredits"}},
+		{&model.ApiCallLog{}, []string{"cache_write_tokens"}},
+	} {
+		// 精简部署或旧测试库可能没有某些表；表缺失时由基线 AutoMigrate 按当前结构建表。
+		if err := ensureColumnsIfTableExists(tx, target.entity, target.columns...); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// migratePaymentOrderChargeMethod 为支付订单增加实收金额、实收货币、汇率快照和支付方式。
+// 旧订单都是按商品货币原价下单，实收金额回填为商品金额，回调与对账校验结果不变。
+func migratePaymentOrderChargeMethod(tx *gorm.DB) error {
+	if err := ensureColumns(tx, &model.PaymentOrder{}, "ChargeAmountFen", "ChargeCurrency", "ExchangeRateMicros", "PaymentMethod"); err != nil {
+		return err
+	}
+	return tx.Model(&model.PaymentOrder{}).
+		Where("charge_currency = '' OR charge_currency IS NULL").
+		Updates(map[string]any{"charge_amount_fen": gorm.Expr("amount_fen"), "charge_currency": gorm.Expr("currency")}).Error
+}
+
+var yingceSchemaMigrations = []migration{
+	{version: 1, name: "official_assets", checksum: "sha256:official-assets-v61-20261026", apply: func(tx *gorm.DB) error { return tx.AutoMigrate(&model.OfficialAsset{}, &model.OfficialAssetImport{}) }},
+	{version: 2, name: "official_asset_recommendations", checksum: "sha256:official-asset-recommendations-v62-20261027", apply: func(tx *gorm.DB) error { return tx.AutoMigrate(&model.OfficialAssetRecommendation{}) }},
+	{version: 3, name: "official_character_snapshots", checksum: "sha256:official-character-snapshots-v63-20261029", apply: func(tx *gorm.DB) error {
+		return tx.AutoMigrate(&model.OfficialAssetRecommendation{}, &model.OfficialAsset{})
+	}},
+	{version: 4, name: "official_recommendation_consent", checksum: "sha256:official-recommendation-consent-v64-20261031", apply: func(tx *gorm.DB) error { return tx.AutoMigrate(&model.OfficialAssetRecommendation{}) }},
+	{version: 5, name: "membership_cards", checksum: "sha256:yingce-membership-cards-v1", apply: migrateMembershipCards},
+	{version: 6, name: "media_parse_logs", checksum: "sha256:yingce-media-parse-logs-v1", apply: func(tx *gorm.DB) error { return tx.AutoMigrate(&model.MediaParseLog{}) }},
+}
+
+// migrateDramaCastVoiceLooks 为短剧设定补角色声音（声音库条目与样本音频）和造型（所属角色、造型名、默认适用章节）。
+// 旧设定都是没有指定声音的角色本体，新增列写成零值。
+func migrateDramaCastVoiceLooks(tx *gorm.DB) error {
+	if err := ensureColumns(tx, &model.DramaCast{}, "VoiceProfileID", "VoiceSampleResourceID", "ParentID", "LookName", "LookFromChapter", "LookToChapter"); err != nil {
+		return err
+	}
+	for column, value := range map[string]any{"voice_profile_id": "", "voice_sample_resource_id": "", "parent_id": "", "look_name": "", "look_from_chapter": 0, "look_to_chapter": 0} {
+		if err := tx.Model(&model.DramaCast{}).Where(column+" IS NULL").Update(column, value).Error; err != nil {
+			return err
+		}
+	}
+	if err := ensureColumns(tx, &model.DramaShot{}, "LookCastIDsJSON"); err != nil {
+		return err
+	}
+	if err := tx.Model(&model.DramaShot{}).Where("look_cast_ids_json IS NULL").Update("look_cast_ids_json", "").Error; err != nil {
+		return err
+	}
+	return ensureIndex(tx, &model.DramaCast{}, "ParentID")
 }
 
 // migrateAgentMemoryDocumentColumns 补齐记忆文件的条目序号与修订的工具调用 ID。
@@ -295,15 +813,7 @@ func migrateAgentMemoryDocumentSkillDiscovery(tx *gorm.DB) error {
 	if err := tx.AutoMigrate(&model.AgentMemoryDocument{}, &model.AgentMemoryDocumentRevision{}); err != nil {
 		return err
 	}
-	for _, field := range []string{"AgentMode", "AgentUseCount", "AgentLastUsedAt"} {
-		if tx.Migrator().HasColumn(&model.UserSkillState{}, field) {
-			continue
-		}
-		if err := tx.Migrator().AddColumn(&model.UserSkillState{}, field); err != nil {
-			return err
-		}
-	}
-	return nil
+	return ensureColumns(tx, &model.UserSkillState{}, "AgentMode", "AgentUseCount", "AgentLastUsedAt")
 }
 
 // migrateUserGroupsPricingCurrency 增加用户分组、分组渠道绑定，以及模型计价货币、充值商品货币和账单分组快照列。
@@ -312,42 +822,29 @@ func migrateUserGroupsPricingCurrency(tx *gorm.DB) error {
 	if err := tx.AutoMigrate(&model.UserGroup{}, &model.UserGroupChannel{}); err != nil {
 		return err
 	}
-	columns := []struct {
-		model any
-		field string
+	for _, target := range []struct {
+		entity any
+		fields []string
 	}{
-		{&model.User{}, "UserGroup"},
-		{&model.ChannelModel{}, "PriceCurrency"},
-		{&model.TopupProduct{}, "Currency"},
-		{&model.BillingOrder{}, "UserGroup"},
-		{&model.BillingOrder{}, "PriceCurrency"},
-		{&model.BillingOrder{}, "CurrencyRateMicrocredits"},
-	}
-	for _, column := range columns {
-		if tx.Migrator().HasColumn(column.model, column.field) {
-			continue
-		}
-		if err := tx.Migrator().AddColumn(column.model, column.field); err != nil {
+		{&model.User{}, []string{"UserGroup"}},
+		{&model.ChannelModel{}, []string{"PriceCurrency"}},
+		{&model.TopupProduct{}, []string{"Currency"}},
+		{&model.BillingOrder{}, []string{"UserGroup", "PriceCurrency", "CurrencyRateMicrocredits"}},
+	} {
+		if err := ensureColumns(tx, target.entity, target.fields...); err != nil {
 			return err
 		}
 	}
-	if !tx.Migrator().HasIndex(&model.User{}, "UserGroup") {
-		return tx.Migrator().CreateIndex(&model.User{}, "UserGroup")
-	}
-	return nil
+	return ensureIndex(tx, &model.User{}, "UserGroup")
 }
 
 // migrateReferralCenter 增加推广人标记和推广码、绑定、返佣三张表；旧用户默认不是推广人。
 func migrateReferralCenter(tx *gorm.DB) error {
-	if !tx.Migrator().HasColumn(&model.User{}, "IsPromoter") {
-		if err := tx.Migrator().AddColumn(&model.User{}, "IsPromoter"); err != nil {
-			return err
-		}
+	if err := ensureColumns(tx, &model.User{}, "IsPromoter"); err != nil {
+		return err
 	}
-	if !tx.Migrator().HasIndex(&model.User{}, "IsPromoter") {
-		if err := tx.Migrator().CreateIndex(&model.User{}, "IsPromoter"); err != nil {
-			return err
-		}
+	if err := ensureIndex(tx, &model.User{}, "IsPromoter"); err != nil {
+		return err
 	}
 	return tx.AutoMigrate(&model.ReferralProfile{}, &model.ReferralBinding{}, &model.ReferralCommission{})
 }
@@ -415,45 +912,14 @@ func migrateCloudAgentGeminiCacheIdentity(tx *gorm.DB) error {
 	return tx.AutoMigrate(&model.CloudAgentGeminiCache{})
 }
 
-func migrateChannelModelTags(tx *gorm.DB) error {
-	if tx.Migrator().HasColumn(&model.ChannelModel{}, "Tags") {
-		return nil
-	}
-	return tx.Migrator().AddColumn(&model.ChannelModel{}, "Tags")
-}
-
-func migrateOAuthStateAcceptedTerms(tx *gorm.DB) error {
-	if tx.Migrator().HasColumn(&model.OAuthState{}, "AcceptedTerms") {
-		return nil
-	}
-	return tx.Migrator().AddColumn(&model.OAuthState{}, "AcceptedTerms")
-}
-
 func migrateChannelCreditCost(tx *gorm.DB) error {
+	costCols := []string{"cost_configured", "cost_unit_price_microcredits", "cost_input_token_price_microcredits", "cost_output_token_price_microcredits", "cost_cached_token_price_microcredits"}
 	for _, entity := range []any{&model.ChannelModelPriceTier{}, &model.BillingOrder{}} {
-		for _, column := range []string{"cost_configured", "cost_unit_price_microcredits", "cost_input_token_price_microcredits", "cost_output_token_price_microcredits", "cost_cached_token_price_microcredits"} {
-			if !tx.Migrator().HasColumn(entity, column) {
-				if err := tx.Migrator().AddColumn(entity, column); err != nil {
-					return err
-				}
-			}
+		if err := ensureColumns(tx, entity, costCols...); err != nil {
+			return err
 		}
 	}
-	for _, column := range []string{"CostBillingMode", "CostQuantity", "CostVideoFormulaTokens"} {
-		if !tx.Migrator().HasColumn(&model.BillingOrder{}, column) {
-			if err := tx.Migrator().AddColumn(&model.BillingOrder{}, column); err != nil {
-				return err
-			}
-		}
-	}
-	return nil
-}
-
-func migrateChannelModelDescription(tx *gorm.DB) error {
-	if tx.Migrator().HasColumn(&model.ChannelModel{}, "Description") {
-		return nil
-	}
-	return tx.Migrator().AddColumn(&model.ChannelModel{}, "Description")
+	return ensureColumns(tx, &model.BillingOrder{}, "CostBillingMode", "CostQuantity", "CostVideoFormulaTokens")
 }
 
 func migrateVideoTokenFormulaSnapshot(tx *gorm.DB) error {
@@ -465,13 +931,6 @@ func migrateVideoTokenFormulaSnapshot(tx *gorm.DB) error {
 		}
 	}
 	return nil
-}
-
-func migrateChannelModelLabel(tx *gorm.DB) error {
-	if tx.Migrator().HasColumn(&model.ChannelModel{}, "ChannelLabel") {
-		return nil
-	}
-	return tx.Migrator().AddColumn(&model.ChannelModel{}, "ChannelLabel")
 }
 
 func migrateSchemaV14(tx *gorm.DB) error {
@@ -522,17 +981,10 @@ func migrateSchemaV14(tx *gorm.DB) error {
 }
 
 func migrateChannelPresentation(tx *gorm.DB) error {
-	for _, column := range []struct {
-		model any
-		field string
-	}{{&model.ModelChannel{}, "PublicAlias"}, {&model.ModelChannel{}, "SortOrder"}, {&model.ChannelModel{}, "SortOrder"}} {
-		if !tx.Migrator().HasColumn(column.model, column.field) {
-			if err := tx.Migrator().AddColumn(column.model, column.field); err != nil {
-				return err
-			}
-		}
+	if err := ensureColumns(tx, &model.ModelChannel{}, "PublicAlias", "SortOrder"); err != nil {
+		return err
 	}
-	return nil
+	return ensureColumns(tx, &model.ChannelModel{}, "SortOrder")
 }
 
 func migrationsForDatabase(db *gorm.DB) ([]migration, error) {
@@ -787,6 +1239,12 @@ func MigrateSchema(db *gorm.DB) error {
 		if err := tx.AutoMigrate(&schemaMigration{}); err != nil {
 			return fmt.Errorf("初始化数据库迁移记录：%w", err)
 		}
+		if err := tx.AutoMigrate(&yingceSchemaMigration{}); err != nil {
+			return fmt.Errorf("初始化出彩迁移记录：%w", err)
+		}
+		if err := relocateLegacyOfficialMigrations(tx); err != nil {
+			return err
+		}
 		if err := normalizeLegacyWorkbenchMigration(tx); err != nil {
 			return err
 		}
@@ -814,23 +1272,143 @@ func MigrateSchema(db *gorm.DB) error {
 				return fmt.Errorf("记录数据库迁移 %d：%w", item.version, err)
 			}
 		}
+		for _, item := range yingceSchemaMigrations {
+			var record yingceSchemaMigration
+			err := tx.First(&record, "version = ?", item.version).Error
+			if err == nil {
+				if err := validateMigrationRecord(schemaMigration(record), item); err != nil {
+					return err
+				}
+				continue
+			}
+			if !errors.Is(err, gorm.ErrRecordNotFound) {
+				return err
+			}
+			if err := item.apply(tx); err != nil {
+				return fmt.Errorf("执行出彩迁移 %d（%s）：%w", item.version, item.name, err)
+			}
+			if err := tx.Create(&yingceSchemaMigration{Version: item.version, Name: item.name, Checksum: item.checksum, AppliedAt: time.Now().UTC()}).Error; err != nil {
+				return err
+			}
+		}
 		return RequireSchemaVersion(tx)
 	})
 }
 
+// relocateLegacyOfficialMigrations recognizes only the complete released local
+// ledger. The transaction also runs all missing upstream migrations or rolls back.
+func relocateLegacyOfficialMigrations(tx *gorm.DB) error {
+	if err := tx.AutoMigrate(&yingceSchemaMigration{}); err != nil {
+		return err
+	}
+	legacy := []struct{ name, checksum string }{
+		{"official_assets", "sha256:official-assets-v61-20261026"},
+		{"official_asset_recommendations", "sha256:official-asset-recommendations-v62-20261027"},
+		{"official_character_snapshots", "sha256:official-character-snapshots-v63-20261029"},
+		{"official_recommendation_consent", "sha256:official-recommendation-consent-v64-20261031"},
+	}
+	for _, start := range []int64{61, 78} {
+		var first schemaMigration
+		err := tx.First(&first, "version = ?", start).Error
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if first.Name != legacy[0].name {
+			continue
+		}
+		var maxVersion int64
+		if err := tx.Model(&schemaMigration{}).Select("COALESCE(MAX(version), 0)").Scan(&maxVersion).Error; err != nil {
+			return err
+		}
+		if maxVersion != start+3 {
+			return fmt.Errorf("旧官方素材迁移账本版本异常: %d", maxVersion)
+		}
+		rows := make([]schemaMigration, 0, len(legacy))
+		for i, item := range legacy {
+			var row schemaMigration
+			if err := tx.First(&row, "version = ?", start+int64(i)).Error; err != nil {
+				return fmt.Errorf("旧官方素材迁移账本不完整: %w", err)
+			}
+			if row.Name != item.name || row.Checksum != item.checksum {
+				return fmt.Errorf("旧官方素材迁移 %d 不匹配", start+int64(i))
+			}
+			rows = append(rows, row)
+		}
+		for _, table := range []string{"official_assets", "official_asset_imports", "official_asset_recommendations"} {
+			if !tx.Migrator().HasTable(table) {
+				return fmt.Errorf("旧官方素材表缺失: %s", table)
+			}
+		}
+		for _, col := range [][2]string{{"official_assets", "character_snapshot_json"}, {"official_asset_recommendations", "snapshot_json"}, {"official_asset_recommendations", "consent_version"}, {"official_asset_recommendations", "consent_at"}} {
+			if !tx.Migrator().HasColumn(col[0], col[1]) {
+				return fmt.Errorf("旧官方素材字段缺失: %s.%s", col[0], col[1])
+			}
+		}
+		var count int64
+		if err := tx.Model(&yingceSchemaMigration{}).Count(&count).Error; err != nil {
+			return err
+		}
+		if count != 0 {
+			return fmt.Errorf("出彩迁移记录已存在，拒绝转换")
+		}
+		for i, row := range rows {
+			if err := tx.Create(&yingceSchemaMigration{Version: int64(i + 1), Name: row.Name, Checksum: row.Checksum, AppliedAt: row.AppliedAt}).Error; err != nil {
+				return err
+			}
+			result := tx.Where("version = ? AND name = ? AND checksum = ?", row.Version, row.Name, row.Checksum).Delete(&schemaMigration{})
+			if result.Error != nil {
+				return result.Error
+			}
+			if result.RowsAffected != 1 {
+				return fmt.Errorf("旧迁移转换失败: %d", row.Version)
+			}
+		}
+		return nil
+	}
+	return nil
+}
+
 func ReadSchemaStatus(db *gorm.DB) (SchemaStatus, error) {
-	status := SchemaStatus{Expected: CurrentSchemaVersion}
+	status := SchemaStatus{Expected: CurrentSchemaVersion, YingceExpected: int64(len(yingceSchemaMigrations))}
 	if !db.Migrator().HasTable(&schemaMigration{}) {
 		return status, nil
 	}
 	if err := db.Model(&schemaMigration{}).Select("COALESCE(MAX(version), 0)").Scan(&status.Current).Error; err != nil {
 		return status, fmt.Errorf("读取数据库结构版本：%w", err)
 	}
+	hasYingceMigrations := db.Migrator().HasTable(&yingceSchemaMigration{})
+	if hasYingceMigrations {
+		if err := db.Model(&yingceSchemaMigration{}).Select("COALESCE(MAX(version), 0)").Scan(&status.YingceCurrent).Error; err != nil {
+			return status, fmt.Errorf("读取出彩数据库结构版本：%w", err)
+		}
+	}
 	if status.Current != status.Expected {
 		return status, nil
 	}
 	if err := validateMigrationRecords(db); err != nil {
 		return status, err
+	}
+	if !hasYingceMigrations {
+		return status, nil
+	}
+	var count int64
+	if err := db.Model(&yingceSchemaMigration{}).Count(&count).Error; err != nil {
+		return status, err
+	}
+	if count != int64(len(yingceSchemaMigrations)) {
+		return status, nil
+	}
+	for _, item := range yingceSchemaMigrations {
+		var row yingceSchemaMigration
+		if err := db.First(&row, "version = ?", item.version).Error; err != nil {
+			return status, err
+		}
+		if err := validateMigrationRecord(schemaMigration(row), item); err != nil {
+			return status, err
+		}
 	}
 	status.Ready = true
 	return status, nil
@@ -876,6 +1454,9 @@ func RequireSchemaVersion(db *gorm.DB) error {
 	}
 	if status.Current > status.Expected {
 		return fmt.Errorf("数据库结构版本 %d 高于程序支持的 %d，拒绝使用旧程序连接新数据库", status.Current, status.Expected)
+	}
+	if !status.Ready {
+		return fmt.Errorf("出彩数据库迁移尚未完成，请先执行 migrate-schema up")
 	}
 	return nil
 }

@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 
 	"yingce/backend/internal/model"
@@ -16,7 +17,8 @@ type taskRouteExecutionPortStub struct {
 	nextAttempts   map[string]*model.RouteAttempt
 	nextErrors     map[string]error
 	processResults map[string]taskRouteExecutionStubResult
-	refreshErr     error
+	refreshErrors  map[string]error
+	refreshCalls   []string
 }
 
 type taskRouteExecutionStubResult struct {
@@ -37,8 +39,9 @@ func (p *taskRouteExecutionPortStub) processTask(_ context.Context, task model.T
 	return result.result, result.canvasOps, result.err
 }
 
-func (p *taskRouteExecutionPortStub) refreshTaskProviderState(*model.Task) error {
-	return p.refreshErr
+func (p *taskRouteExecutionPortStub) refreshTaskProviderState(task *model.Task) error {
+	p.refreshCalls = append(p.refreshCalls, task.ID)
+	return p.refreshErrors[task.ID]
 }
 
 func (p *taskRouteExecutionPortStub) finishTaskRouteAttempt(attempt *model.RouteAttempt, _ *model.Task, taskErr error) {
@@ -96,18 +99,18 @@ func TestTaskRouteExecutorSurfacesProviderResultWhenStateRefreshFails(t *testing
 	first := &model.RouteAttempt{RouteID: "route-a"}
 	stateErr := errors.New("刷新任务上游状态失败：database unavailable")
 	p := &taskRouteExecutionPortStub{
-		refreshErr: stateErr,
+		refreshErrors: map[string]error{"task-1": stateErr},
 		processResults: map[string]taskRouteExecutionStubResult{
 			"route-a": {result: map[string]interface{}{"ok": true}},
 		},
 	}
-	task := &model.Task{ID: "task-1", UserID: "user-1", RouteID: "route-a"}
+	task := &model.Task{Type: "canvas_audio", ID: "task-1", UserID: "user-1", RouteID: "route-a"}
 
 	result, err := (&taskRouteExecutor{port: p}).execute(context.Background(), task, first)
 	if err != nil {
 		t.Fatalf("execute() error = %v", err)
 	}
-	if !result.providerSucceeded || !errors.Is(result.err, stateErr) {
+	if !result.providerSucceeded || !errors.Is(result.err, stateErr) || result.result["ok"] != true {
 		t.Fatalf("unexpected execution result: %+v", result)
 	}
 	if len(p.finished) != 0 || len(p.processCalls) != 1 {
@@ -120,18 +123,18 @@ func TestTaskRouteExecutorPreservesNotStartedProviderFailureWhenStateRefreshFail
 	providerErr := providerRequestNotStartedError{Err: errors.New("provider request was blocked before dispatch")}
 	stateErr := errors.New("刷新任务上游状态失败：database unavailable")
 	p := &taskRouteExecutionPortStub{
-		refreshErr: stateErr,
+		refreshErrors: map[string]error{"task-1": stateErr},
 		processResults: map[string]taskRouteExecutionStubResult{
 			"route-a": {err: providerErr},
 		},
 	}
-	task := &model.Task{ID: "task-1", UserID: "user-1", RouteID: "route-a"}
+	task := &model.Task{Type: "canvas_audio", ID: "task-1", UserID: "user-1", RouteID: "route-a"}
 
 	result, err := (&taskRouteExecutor{port: p}).execute(context.Background(), task, first)
 	if err != nil {
 		t.Fatalf("execute() error = %v", err)
 	}
-	if result.providerSucceeded || !errors.Is(result.err, providerErr) || !errors.Is(result.err, stateErr) {
+	if result.providerSucceeded || !errors.Is(result.err, providerErr) || !errors.Is(result.err, stateErr) || !providerRequestDefinitelyNotSubmitted(result.err) {
 		t.Fatalf("unexpected execution result: %+v", result)
 	}
 	if len(p.finished) != 0 || len(p.processCalls) != 1 {
@@ -160,5 +163,43 @@ func TestTaskRouteExecutorStopsWhenRouteSwitchFails(t *testing.T) {
 	}
 	if len(p.processCalls) != 1 || len(p.finished) != 1 || len(p.logs) != 1 {
 		t.Fatalf("expected one failed route and one warning, calls=%v finished=%v logs=%v", p.processCalls, p.finished, p.logs)
+	}
+}
+
+func TestTaskRouteExecutorKeepsProviderResultWhenStateRefreshFails(t *testing.T) {
+	first := &model.RouteAttempt{RouteID: "route-a"}
+	refreshErr := errors.New("读取任务状态失败：database is locked")
+	p := &taskRouteExecutionPortStub{
+		nextAttempts:   map[string]*model.RouteAttempt{"route-a": {RouteID: "route-b"}},
+		nextErrors:     map[string]error{},
+		refreshErrors:  map[string]error{"task-1": refreshErr},
+		processResults: map[string]taskRouteExecutionStubResult{"route-a": {result: map[string]interface{}{"text": "ok"}, canvasOps: []map[string]interface{}{{"type": "add_node"}}}},
+	}
+	task := &model.Task{ID: "task-1", UserID: "user-1", RouteID: "route-a"}
+
+	result, err := (&taskRouteExecutor{port: p}).execute(context.Background(), task, first)
+	if err != nil {
+		t.Fatalf("execute() error = %v", err)
+	}
+	if len(p.processCalls) != 1 {
+		t.Fatalf("processTask calls = %v, want exactly one (no re-dispatch after refresh failure)", p.processCalls)
+	}
+	if len(p.refreshCalls) != 1 || len(p.dispatchCalls) != 1 {
+		t.Fatalf("refresh calls = %v, dispatch calls = %v", p.refreshCalls, p.dispatchCalls)
+	}
+	if result.err != nil || !result.providerSucceeded {
+		t.Fatalf("result must stay successful: %+v", result)
+	}
+	if got := result.result["text"]; got != "ok" {
+		t.Fatalf("result lost = %v", result.result)
+	}
+	if len(result.canvasOps) != 1 || result.canvasOps[0]["type"] != "add_node" {
+		t.Fatalf("canvasOps lost = %v", result.canvasOps)
+	}
+	if len(p.finished) != 1 || p.finished[0] != "route-a:succeeded" {
+		t.Fatalf("finished attempts = %v, want succeeded", p.finished)
+	}
+	if len(p.logs) != 1 || !strings.Contains(p.logs[0], "刷新任务上游状态失败，继续保存生成结果") || !strings.Contains(p.logs[0], refreshErr.Error()) {
+		t.Fatalf("warning logs = %v", p.logs)
 	}
 }

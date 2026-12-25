@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"gorm.io/gorm"
+	"yingce/backend/internal/imagebilling"
 	"yingce/backend/internal/model"
 	"yingce/backend/internal/protocol"
 	"yingce/backend/internal/repository"
@@ -17,19 +18,21 @@ import (
 var logicalModelCodePattern = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{1,79}$`)
 
 type LogicalModelRequest struct {
-	Code                    string `json:"code"`
-	Name                    string `json:"name"`
-	Icon                    string `json:"icon"`
-	Description             string `json:"description"`
-	Capability              string `json:"capability"`
-	Enabled                 bool   `json:"enabled"`
-	SortOrder               int    `json:"sortOrder"`
-	PricePolicy             string `json:"pricePolicy"`
-	BillingMode             string `json:"billingMode"`
-	UnitPriceMicrocredits   int64  `json:"unitPriceMicrocredits"`
-	InputPriceMicrocredits  int64  `json:"inputPriceMicrocredits"`
-	OutputPriceMicrocredits int64  `json:"outputPriceMicrocredits"`
-	CachedPriceMicrocredits int64  `json:"cachedPriceMicrocredits"`
+	ImagePricing                *model.ImagePricing `json:"imagePricing,omitempty"`
+	Code                        string              `json:"code"`
+	Name                        string              `json:"name"`
+	Icon                        string              `json:"icon"`
+	Description                 string              `json:"description"`
+	Capability                  string              `json:"capability"`
+	Enabled                     bool                `json:"enabled"`
+	SortOrder                   int                 `json:"sortOrder"`
+	PricePolicy                 string              `json:"pricePolicy"`
+	BillingMode                 string              `json:"billingMode"`
+	UnitPriceMicrocredits       int64               `json:"unitPriceMicrocredits"`
+	InputPriceMicrocredits      int64               `json:"inputPriceMicrocredits"`
+	OutputPriceMicrocredits     int64               `json:"outputPriceMicrocredits"`
+	CachedPriceMicrocredits     int64               `json:"cachedPriceMicrocredits"`
+	CacheWritePriceMicrocredits int64               `json:"cacheWritePriceMicrocredits"`
 	// LegacyModelIDs 只用于将用户本地保存的旧目录选择迁移到当前模型家族，
 	// 不能用它重写任务、账单或路由尝试中的不可变快照。
 	LegacyModelIDs []string              `json:"legacyModelIds"`
@@ -48,25 +51,27 @@ type LogicalRouteRequest struct {
 }
 
 type PublicLogicalModel struct {
-	ID                      string                        `json:"id"`
-	Code                    string                        `json:"code"`
-	Name                    string                        `json:"name"`
-	Icon                    string                        `json:"icon"`
-	Description             string                        `json:"description"`
-	Capability              string                        `json:"capability"`
-	SortOrder               int                           `json:"sortOrder"`
-	PricePolicy             string                        `json:"pricePolicy"`
-	PricingMode             string                        `json:"pricingMode"`
-	DisplayPrice            *int64                        `json:"displayPrice,omitempty"`
-	PriceLabel              string                        `json:"priceLabel"`
-	BillingMode             string                        `json:"billingMode"`
-	UnitPriceMicrocredits   int64                         `json:"unitPriceMicrocredits"`
-	InputPriceMicrocredits  int64                         `json:"inputPriceMicrocredits"`
-	OutputPriceMicrocredits int64                         `json:"outputPriceMicrocredits"`
-	CachedPriceMicrocredits int64                         `json:"cachedPriceMicrocredits"`
-	PriceTiers              []PublicLogicalModelPriceTier `json:"priceTiers"`
-	LegacyModelIDs          []string                      `json:"legacyModelIds"`
-	CapabilitySpec          CapabilitySpec                `json:"capabilitySpec"`
+	ImagePricing                *model.ImagePricing           `json:"imagePricing,omitempty"`
+	ID                          string                        `json:"id"`
+	Code                        string                        `json:"code"`
+	Name                        string                        `json:"name"`
+	Icon                        string                        `json:"icon"`
+	Description                 string                        `json:"description"`
+	Capability                  string                        `json:"capability"`
+	SortOrder                   int                           `json:"sortOrder"`
+	PricePolicy                 string                        `json:"pricePolicy"`
+	PricingMode                 string                        `json:"pricingMode"`
+	DisplayPrice                *int64                        `json:"displayPrice,omitempty"`
+	PriceLabel                  string                        `json:"priceLabel"`
+	BillingMode                 string                        `json:"billingMode"`
+	UnitPriceMicrocredits       int64                         `json:"unitPriceMicrocredits"`
+	InputPriceMicrocredits      int64                         `json:"inputPriceMicrocredits"`
+	OutputPriceMicrocredits     int64                         `json:"outputPriceMicrocredits"`
+	CachedPriceMicrocredits     int64                         `json:"cachedPriceMicrocredits"`
+	CacheWritePriceMicrocredits int64                         `json:"cacheWritePriceMicrocredits"`
+	PriceTiers                  []PublicLogicalModelPriceTier `json:"priceTiers"`
+	LegacyModelIDs              []string                      `json:"legacyModelIds"`
+	CapabilitySpec              CapabilitySpec                `json:"capabilitySpec"`
 	// CapabilityProfiles 是创作端可见的匿名能力组合，不暴露其背后的供应线路关系。
 	CapabilityProfiles []CapabilitySpec `json:"capabilityProfiles"`
 	DefaultOptions     map[string]any   `json:"defaultOptions"`
@@ -76,14 +81,22 @@ type PublicLogicalModel struct {
 // PublicLogicalModelPriceTier 是创作端用于约束规格选择和展示当前报价的安全投影，
 // 不暴露供应渠道、上游模型 ID 或内部路由信息。
 type PublicLogicalModelPriceTier struct {
-	Selector                     map[string]string `json:"selector"`
-	Resolution                   string            `json:"resolution"`
-	VideoSeconds                 int               `json:"videoSeconds"`
-	BillingMode                  string            `json:"billingMode"`
-	UnitPriceMicrocredits        int64             `json:"unitPriceMicrocredits"`
-	InputTokenPriceMicrocredits  int64             `json:"inputTokenPriceMicrocredits"`
-	OutputTokenPriceMicrocredits int64             `json:"outputTokenPriceMicrocredits"`
-	CachedTokenPriceMicrocredits int64             `json:"cachedTokenPriceMicrocredits"`
+	ImagePricing                     *model.ImagePricing `json:"imagePricing,omitempty"`
+	Selector                         map[string]string   `json:"selector"`
+	Resolution                       string              `json:"resolution"`
+	VideoSeconds                     int                 `json:"videoSeconds"`
+	BillingMode                      string              `json:"billingMode"`
+	PriceCurrency                    string              `json:"priceCurrency"`
+	UnitPriceMicrocredits            int64               `json:"unitPriceMicrocredits"`
+	UnitPriceCredits                 string              `json:"priceCredits,omitempty"`
+	InputTokenPriceMicrocredits      int64               `json:"inputTokenPriceMicrocredits"`
+	InputTokenPriceCredits           string              `json:"inputPriceCredits,omitempty"`
+	OutputTokenPriceMicrocredits     int64               `json:"outputTokenPriceMicrocredits"`
+	OutputTokenPriceCredits          string              `json:"outputPriceCredits,omitempty"`
+	CachedTokenPriceMicrocredits     int64               `json:"cachedTokenPriceMicrocredits"`
+	CachedTokenPriceCredits          string              `json:"cachedPriceCredits,omitempty"`
+	CacheWriteTokenPriceMicrocredits int64               `json:"cacheWriteTokenPriceMicrocredits"`
+	CacheWriteTokenPriceCredits      string              `json:"cacheWritePriceCredits,omitempty"`
 }
 
 type AdminLogicalRoute struct {
@@ -166,7 +179,17 @@ func (s *Service) AdminLogicalModels(actor *model.User) ([]AdminLogicalModel, er
 		}
 		admin, buildErr := s.buildAdminLogicalModel(item, graph, systemChannelByID)
 		if buildErr != nil {
-			return nil, buildErr
+			// Keep invalid entries visible for repair without hiding healthy stage
+			// models from the ecommerce administrator's model catalog.
+			result = append(result, AdminLogicalModel{
+				PublicLogicalModel: PublicLogicalModel{ID: item.ID, Code: item.Code, Name: item.Name, Capability: item.Capability, Available: false},
+				Enabled:            item.Enabled,
+				ActiveRevisionID:   graph.Revision.ID,
+				RevisionVersion:    graph.Revision.Version,
+				ConfigurationError: buildErr.Error(),
+				Routes:             []AdminLogicalRoute{},
+			})
+			continue
 		}
 		result = append(result, *admin)
 	}
@@ -366,96 +389,161 @@ func (s *Service) DeleteAdminLogicalModel(actor *model.User, id string) error {
 }
 
 func (s *Service) logicalModelBundle(actor *model.User, id string, req LogicalModelRequest) (*model.LogicalModel, *model.LogicalModelRevision, []model.LogicalModelRoute, bool, error) {
+	code, name, capability, err := normalizeLogicalModelIdentity(req)
+	if err != nil {
+		return nil, nil, nil, false, err
+	}
+	sourceChannelModelID := strings.TrimSpace(req.SourceChannelModelID)
+	capability, err = s.applyLogicalModelSourceChannel(id, sourceChannelModelID, &req, capability)
+	if err != nil {
+		return nil, nil, nil, false, err
+	}
+	if err := normalizeLogicalModelSpecAndDefaults(&req, capability); err != nil {
+		return nil, nil, nil, false, err
+	}
+	pricePolicy, billingMode, err := normalizeLogicalModelPricing(&req, capability)
+	if err != nil {
+		return nil, nil, nil, false, err
+	}
+	item, creating, err := s.buildLogicalModelItem(id, sourceChannelModelID, code, name, capability, pricePolicy, billingMode, req)
+	if err != nil {
+		return nil, nil, nil, false, err
+	}
+	revision, err := s.buildLogicalModelRevision(actor, item, req)
+	if err != nil {
+		return nil, nil, nil, false, err
+	}
+	routes, structuralRouteSpecs, settlementRouteSpecs, enabledRouteProtocols, err := s.buildLogicalModelRoutes(&req, capability, pricePolicy)
+	if err != nil {
+		return nil, nil, nil, false, err
+	}
+	if err := finalizeLogicalModelRoutes(&req, revision, capability, pricePolicy, billingMode, enabledRouteProtocols, structuralRouteSpecs, settlementRouteSpecs); err != nil {
+		return nil, nil, nil, false, err
+	}
+	return item, revision, routes, creating, nil
+}
+
+func normalizeLogicalModelIdentity(req LogicalModelRequest) (string, string, string, error) {
 	code := strings.ToLower(strings.TrimSpace(req.Code))
 	name := strings.TrimSpace(req.Name)
 	capability := normalizeCapability(req.Capability)
 	if !logicalModelCodePattern.MatchString(code) {
-		return nil, nil, nil, false, BadAuthRequest("模型 code 需为 2-80 位小写字母、数字、点、下划线或连字符")
+		return "", "", "", BadAuthRequest("模型 code 需为 2-80 位小写字母、数字、点、下划线或连字符")
 	}
 	if name == "" || len([]rune(name)) > 120 {
-		return nil, nil, nil, false, BadAuthRequest("请填写 1-120 个字符的模型名称")
+		return "", "", "", BadAuthRequest("请填写 1-120 个字符的模型名称")
 	}
-	sourceChannelModelID := strings.TrimSpace(req.SourceChannelModelID)
-	if sourceChannelModelID != "" {
-		source, sourceErr := s.repo.ChannelModel(sourceChannelModelID)
-		if sourceErr != nil {
-			return nil, nil, nil, false, BadAuthRequest("系统渠道模型不存在")
-		}
-		if _, channelErr := s.repo.AdminSystemChannel(source.ChannelID); channelErr != nil {
-			return nil, nil, nil, false, BadAuthRequest("前台模型只能同步系统渠道模型")
-		}
-		capability = normalizeCapability(source.Capability)
-		derivedSpec, specErr := channelModelCapabilitySpec(*source, s.protocolRegistry())
-		if specErr != nil {
-			return nil, nil, nil, false, specErr
-		}
-		derivedDefaults, defaultsErr := channelModelDefaultOptions(*source, derivedSpec, s.protocolRegistry())
-		if defaultsErr != nil {
-			return nil, nil, nil, false, defaultsErr
-		}
-		if len(req.Routes) == 0 {
-			req.CapabilitySpec = derivedSpec
-			req.DefaultOptions = derivedDefaults
-			req.Routes = []LogicalRouteRequest{{ChannelModelID: source.ID, Enabled: true, Priority: 100, Weight: 100}}
-		}
-		req.PricePolicy = "channel"
-		req.BillingMode = "fixed_request"
-		req.UnitPriceMicrocredits, req.InputPriceMicrocredits, req.OutputPriceMicrocredits, req.CachedPriceMicrocredits = 0, 0, 0, 0
-		// 未完成定价的系统模型仅在后台目录保留同步记录，不能暴露到创作端。
-		if strings.TrimSpace(id) == "" {
-			req.Enabled = source.Enabled && channelModelHasActivePriceTier(*source)
-		}
+	return code, name, capability, nil
+}
+
+func (s *Service) applyLogicalModelSourceChannel(id, sourceChannelModelID string, req *LogicalModelRequest, capability string) (string, error) {
+	if sourceChannelModelID == "" {
+		return capability, nil
 	}
+	source, err := s.repo.ChannelModel(sourceChannelModelID)
+	if err != nil {
+		return capability, BadAuthRequest("系统渠道模型不存在")
+	}
+	if _, err := s.repo.AdminSystemChannel(source.ChannelID); err != nil {
+		return capability, BadAuthRequest("前台模型只能同步系统渠道模型")
+	}
+	capability = normalizeCapability(source.Capability)
+	profile, err := normalizedChannelModelCapability(source, s.protocolRegistry())
+	if err != nil {
+		return capability, err
+	}
+	derivedSpec, err := CapabilitySpecFromModelCapabilityConfig(profile, capability)
+	if err != nil {
+		return capability, err
+	}
+	derivedSpec = capabilitySpecWithPriceTiers(derivedSpec, *source)
+	derivedDefaults, err := channelModelDefaultOptions(*source, derivedSpec, profile)
+	if err != nil {
+		return capability, err
+	}
+	if len(req.Routes) == 0 {
+		req.CapabilitySpec = derivedSpec
+		req.DefaultOptions = derivedDefaults
+		req.Routes = []LogicalRouteRequest{{ChannelModelID: source.ID, Enabled: true, Priority: 100, Weight: 100}}
+	}
+	req.PricePolicy = "channel"
+	req.BillingMode = "fixed_request"
+	req.UnitPriceMicrocredits, req.InputPriceMicrocredits, req.OutputPriceMicrocredits, req.CachedPriceMicrocredits, req.CacheWritePriceMicrocredits = 0, 0, 0, 0, 0
+	// 未完成定价的系统模型仅在后台目录保留同步记录，不能暴露到创作端。
+	if strings.TrimSpace(id) == "" {
+		req.Enabled = source.Enabled && channelModelHasActivePriceTier(*source)
+	}
+	return capability, nil
+}
+
+func normalizeLogicalModelSpecAndDefaults(req *LogicalModelRequest, capability string) error {
 	normalizedSpec, err := NormalizeCapabilitySpec(req.CapabilitySpec)
 	if err != nil {
-		return nil, nil, nil, false, err
+		return err
 	}
 	req.CapabilitySpec = normalizedSpec
 	if normalizeCapability(req.CapabilitySpec.Capability) != capability {
-		return nil, nil, nil, false, BadAuthRequest("前台模型类型与能力配置不一致")
+		return BadAuthRequest("前台模型类型与能力配置不一致")
 	}
 	normalizedDefaults, err := normalizeLogicalDefaults(req.CapabilitySpec, req.DefaultOptions)
 	if err != nil {
-		return nil, nil, nil, false, err
+		return err
 	}
 	req.DefaultOptions = normalizedDefaults
-	if req.UnitPriceMicrocredits < 0 || req.InputPriceMicrocredits < 0 || req.OutputPriceMicrocredits < 0 || req.CachedPriceMicrocredits < 0 {
-		return nil, nil, nil, false, BadAuthRequest("用户价格不能为负数")
+	return nil
+}
+
+func normalizeLogicalModelPricing(req *LogicalModelRequest, capability string) (string, string, error) {
+	if req.UnitPriceMicrocredits < 0 || req.InputPriceMicrocredits < 0 || req.OutputPriceMicrocredits < 0 || req.CachedPriceMicrocredits < 0 || req.CacheWritePriceMicrocredits < 0 {
+		return "", "", BadAuthRequest("用户价格不能为负数")
 	}
 	pricePolicy := strings.TrimSpace(req.PricePolicy)
 	if pricePolicy != "channel" && pricePolicy != "unified" {
-		return nil, nil, nil, false, BadAuthRequest("请选择跟随供应价格或统一定价")
+		return "", "", BadAuthRequest("请选择跟随供应价格或统一定价")
 	}
 	billingMode := strings.TrimSpace(req.BillingMode)
 	if pricePolicy == "channel" {
 		billingMode = "fixed_request"
-		req.UnitPriceMicrocredits, req.InputPriceMicrocredits, req.OutputPriceMicrocredits, req.CachedPriceMicrocredits = 0, 0, 0, 0
-	} else if billingMode != "fixed_request" && billingMode != "per_second" && billingMode != "token" {
-		return nil, nil, nil, false, BadAuthRequest("前台模型计费方式仅支持按次、按秒或 Token")
+		req.UnitPriceMicrocredits, req.InputPriceMicrocredits, req.OutputPriceMicrocredits, req.CachedPriceMicrocredits, req.CacheWritePriceMicrocredits = 0, 0, 0, 0, 0
+	} else if billingMode != "fixed_request" && billingMode != "per_second" && billingMode != "token" && billingMode != imagebilling.Mode {
+		return "", "", BadAuthRequest("前台模型计费方式仅支持按次、按秒、Token 或图片用量")
 	}
 	if pricePolicy == "unified" && billingMode == "per_second" && capability != "video" && capability != "audio" {
-		return nil, nil, nil, false, BadAuthRequest("只有视频或音频前台模型可以按秒计费")
+		return "", "", BadAuthRequest("只有视频或音频前台模型可以按秒计费")
 	}
 	if pricePolicy == "unified" && billingMode == "token" {
-		if err := validateTokenPrices(capability, req.InputPriceMicrocredits, req.OutputPriceMicrocredits, req.CachedPriceMicrocredits); err != nil {
-			return nil, nil, nil, false, err
+		if err := validateTokenPrices(capability, req.InputPriceMicrocredits, req.OutputPriceMicrocredits, req.CachedPriceMicrocredits, req.CacheWritePriceMicrocredits); err != nil {
+			return "", "", err
 		}
 	}
+	if pricePolicy == "unified" && billingMode == imagebilling.Mode {
+		if capability != "image" {
+			return "", "", BadAuthRequest("图片用量计费仅适用于图片前台模型")
+		}
+		if err := imagebilling.Validate(req.ImagePricing); err != nil {
+			return "", "", BadAuthRequest(err.Error())
+		}
+	}
+	return pricePolicy, billingMode, nil
+}
+
+func (s *Service) buildLogicalModelItem(id, sourceChannelModelID, code, name, capability, pricePolicy, billingMode string, req LogicalModelRequest) (*model.LogicalModel, bool, error) {
 	creating := strings.TrimSpace(id) == ""
 	var item *model.LogicalModel
+	var err error
 	if creating {
 		id, err = s.repo.NextPrefixedID("LMODEL")
 		if err != nil {
-			return nil, nil, nil, false, err
+			return nil, false, err
 		}
 		item = &model.LogicalModel{ID: id, CreatedAt: time.Now()}
 	} else {
 		item, err = s.repo.LogicalModel(id)
 		if err != nil {
-			return nil, nil, nil, false, err
+			return nil, false, err
 		}
 		if item.ArchivedAt != nil {
-			return nil, nil, nil, false, BadAuthRequest("前台模型不存在或已删除")
+			return nil, false, BadAuthRequest("前台模型不存在或已删除")
 		}
 	}
 	item.Code, item.Name, item.Icon, item.Description, item.Capability = code, name, strings.TrimSpace(req.Icon), strings.TrimSpace(req.Description), capability
@@ -464,27 +552,36 @@ func (s *Service) logicalModelBundle(actor *model.User, id string, req LogicalMo
 	}
 	item.Enabled, item.SortOrder, item.PricePolicy, item.BillingMode = req.Enabled, req.SortOrder, pricePolicy, billingMode
 	item.UnitPriceMicrocredits, item.InputPriceMicrocredits, item.OutputPriceMicrocredits, item.CachedPriceMicrocredits = req.UnitPriceMicrocredits, req.InputPriceMicrocredits, req.OutputPriceMicrocredits, req.CachedPriceMicrocredits
+	item.CacheWritePriceMicrocredits = req.CacheWritePriceMicrocredits
+	item.ImagePricing = req.ImagePricing
 	if req.LegacyModelIDs != nil {
 		legacyJSON, marshalErr := json.Marshal(normalizeLegacyModelIDs(req.LegacyModelIDs))
 		if marshalErr != nil {
-			return nil, nil, nil, false, marshalErr
+			return nil, false, marshalErr
 		}
 		item.LegacyModelIDsJSON = string(legacyJSON)
 	}
 	item.UpdatedAt = time.Now()
+	return item, creating, nil
+}
+
+func (s *Service) buildLogicalModelRevision(actor *model.User, item *model.LogicalModel, req LogicalModelRequest) (*model.LogicalModelRevision, error) {
 	revisionID, err := s.repo.NextPrefixedID("REVISION")
 	if err != nil {
-		return nil, nil, nil, false, err
+		return nil, err
 	}
 	specJSON, err := json.Marshal(req.CapabilitySpec)
 	if err != nil {
-		return nil, nil, nil, false, fmt.Errorf("序列化前台模型能力合同失败：%w", err)
+		return nil, fmt.Errorf("序列化前台模型能力合同失败：%w", err)
 	}
 	defaultsJSON, err := json.Marshal(defaultMap(req.DefaultOptions))
 	if err != nil {
-		return nil, nil, nil, false, fmt.Errorf("序列化前台模型默认参数失败：%w", err)
+		return nil, fmt.Errorf("序列化前台模型默认参数失败：%w", err)
 	}
-	revision := &model.LogicalModelRevision{ID: revisionID, LogicalModelID: item.ID, CapabilitySpecJSON: string(specJSON), DefaultOptionsJSON: string(defaultsJSON), CreatedBy: actor.ID, CreatedAt: time.Now()}
+	return &model.LogicalModelRevision{ID: revisionID, LogicalModelID: item.ID, CapabilitySpecJSON: string(specJSON), DefaultOptionsJSON: string(defaultsJSON), CreatedBy: actor.ID, CreatedAt: time.Now()}, nil
+}
+
+func (s *Service) buildLogicalModelRoutes(req *LogicalModelRequest, capability, pricePolicy string) ([]model.LogicalModelRoute, []CapabilitySpec, []CapabilitySpec, []model.ChannelInterfaceType, error) {
 	routes := make([]model.LogicalModelRoute, 0, len(req.Routes))
 	seenChannelModels := make(map[string]bool, len(req.Routes))
 	structuralRouteSpecs := make([]CapabilitySpec, 0, len(req.Routes))
@@ -493,31 +590,31 @@ func (s *Service) logicalModelBundle(actor *model.User, id string, req LogicalMo
 	for _, input := range req.Routes {
 		channelModelID := strings.TrimSpace(input.ChannelModelID)
 		if channelModelID == "" || seenChannelModels[channelModelID] {
-			return nil, nil, nil, false, BadAuthRequest("供应线路必须选择不重复的渠道模型")
+			return nil, nil, nil, nil, BadAuthRequest("供应线路必须选择不重复的渠道模型")
 		}
 		seenChannelModels[channelModelID] = true
-		channelModel, modelErr := s.repo.ChannelModel(channelModelID)
-		if modelErr != nil {
-			return nil, nil, nil, false, BadAuthRequest("供应线路引用的渠道模型不存在")
+		channelModel, err := s.repo.ChannelModel(channelModelID)
+		if err != nil {
+			return nil, nil, nil, nil, BadAuthRequest("供应线路引用的渠道模型不存在")
 		}
-		capabilitySpec, specErr := channelModelCapabilitySpec(*channelModel, s.protocolRegistry())
-		if specErr != nil {
-			return nil, nil, nil, false, specErr
+		capabilitySpec, err := channelModelCapabilitySpec(*channelModel, s.protocolRegistry())
+		if err != nil {
+			return nil, nil, nil, nil, err
 		}
 		if normalizeCapability(capabilitySpec.Capability) != capability {
-			return nil, nil, nil, false, BadAuthRequest("供应线路能力类型与前台模型不一致")
+			return nil, nil, nil, nil, BadAuthRequest("供应线路能力类型与前台模型不一致")
 		}
 		if input.Enabled {
 			enabledRouteProtocols = append(enabledRouteProtocols, channelModel.Protocol)
 		}
 		if req.Enabled && input.Enabled && input.Weight <= 0 {
-			return nil, nil, nil, false, BadAuthRequest("启用供应线路的同级权重必须大于 0")
+			return nil, nil, nil, nil, BadAuthRequest("启用供应线路的同级权重必须大于 0")
 		}
 		if input.Weight < 0 {
-			return nil, nil, nil, false, BadAuthRequest("供应线路的同级权重不能为负数")
+			return nil, nil, nil, nil, BadAuthRequest("供应线路的同级权重不能为负数")
 		}
-		if _, channelErr := s.repo.SystemChannel(channelModel.ChannelID); channelErr != nil {
-			return nil, nil, nil, false, BadAuthRequest("供应线路只能选择系统渠道模型")
+		if _, err := s.repo.SystemChannel(channelModel.ChannelID); err != nil {
+			return nil, nil, nil, nil, BadAuthRequest("供应线路只能选择系统渠道模型")
 		}
 		if req.Enabled && input.Enabled && channelModel.Enabled {
 			structuralRouteSpecs = append(structuralRouteSpecs, capabilitySpec)
@@ -525,15 +622,19 @@ func (s *Service) logicalModelBundle(actor *model.User, id string, req LogicalMo
 				settlementRouteSpecs = append(settlementRouteSpecs, capabilitySpec)
 			}
 		}
-		routeID, idErr := s.repo.NextPrefixedID("ROUTE")
-		if idErr != nil {
-			return nil, nil, nil, false, idErr
+		routeID, err := s.repo.NextPrefixedID("ROUTE")
+		if err != nil {
+			return nil, nil, nil, nil, err
 		}
 		routes = append(routes, model.LogicalModelRoute{ID: routeID, ChannelModelID: channelModel.ID, Enabled: input.Enabled, Priority: input.Priority, Weight: input.Weight, CreatedAt: time.Now(), UpdatedAt: time.Now()})
 	}
+	return routes, structuralRouteSpecs, settlementRouteSpecs, enabledRouteProtocols, nil
+}
+
+func finalizeLogicalModelRoutes(req *LogicalModelRequest, revision *model.LogicalModelRevision, capability, pricePolicy, billingMode string, enabledRouteProtocols []model.ChannelInterfaceType, structuralRouteSpecs, settlementRouteSpecs []CapabilitySpec) error {
 	if pricePolicy == "unified" && billingMode == "token" {
 		if !supportsLogicalModelTokenBilling(capability, enabledRouteProtocols) {
-			return nil, nil, nil, false, BadAuthRequest("Token 计费仅支持文本和视频前台模型")
+			return BadAuthRequest("Token 计费仅支持文本和视频前台模型")
 		}
 	}
 	if capability == "image" && len(structuralRouteSpecs) > 0 {
@@ -542,12 +643,12 @@ func (s *Service) logicalModelBundle(actor *model.User, id string, req LogicalMo
 		reconciled := effectiveImageParameterSpec(req.CapabilitySpec, structuralRouteSpecs)
 		if reconciled.ImageParameters != nil {
 			if err := validateProductSpecWithinRoutes(req.CapabilitySpec, structuralRouteSpecs); err != nil {
-				return nil, nil, nil, false, err
+				return err
 			}
 			req.CapabilitySpec = reconciled
-			encodedSpec, encodeErr := json.Marshal(reconciled)
-			if encodeErr != nil {
-				return nil, nil, nil, false, encodeErr
+			encodedSpec, err := json.Marshal(reconciled)
+			if err != nil {
+				return err
 			}
 			revision.CapabilitySpecJSON = string(encodedSpec)
 		}
@@ -555,16 +656,16 @@ func (s *Service) logicalModelBundle(actor *model.User, id string, req LogicalMo
 	// 停用必须始终可执行，便于管理员立即阻止失效线路继续对外服务；重新启用时再强校验结构能力和计费可用性。
 	if req.Enabled {
 		if len(structuralRouteSpecs) == 0 {
-			return nil, nil, nil, false, BadAuthRequest("启用前台模型前至少需要一条已启用的供应线路")
+			return BadAuthRequest("启用前台模型前至少需要一条已启用的供应线路")
 		}
 		if err := validateProductSpecWithinRoutes(req.CapabilitySpec, structuralRouteSpecs); err != nil {
-			return nil, nil, nil, false, err
+			return err
 		}
 		if availabilityError := logicalModelAvailabilityError(pricePolicy, req.CapabilitySpec, structuralRouteSpecs, settlementRouteSpecs); availabilityError != "" {
-			return nil, nil, nil, false, BadAuthRequest(availabilityError)
+			return BadAuthRequest(availabilityError)
 		}
 	}
-	return item, revision, routes, creating, nil
+	return nil
 }
 
 func supportsLogicalModelTokenBilling(capability string, enabledRouteProtocols []model.ChannelInterfaceType) bool {
@@ -624,12 +725,10 @@ func defaultMap(value map[string]any) map[string]any {
 }
 
 func channelModelCapabilitySpec(channelModel model.ChannelModel, registries ...*protocol.Registry) (CapabilitySpec, error) {
-	config, err := DecodeModelCapabilityConfig(channelModel.CapabilityConfigJSON)
-	if err != nil {
-		return CapabilitySpec{}, BadAuthRequest("渠道模型能力配置无效，请先修复渠道模型")
-	}
-	if config != nil {
-		config, err = NormalizeModelCapabilityConfigForModel(normalizeCapability(channelModel.Capability), string(channelModel.Protocol), firstNonEmpty(channelModel.ProviderModelKey, channelModel.ModelKey), config, registries...)
+	var config *ModelCapabilityConfig
+	if strings.TrimSpace(channelModel.CapabilityConfigJSON) != "" {
+		var err error
+		config, err = normalizedChannelModelCapability(&channelModel, registries...)
 		if err != nil {
 			return CapabilitySpec{}, err
 		}
@@ -702,51 +801,37 @@ func capabilitySpecWithPriceTiers(spec CapabilitySpec, channelModel model.Channe
 	return result
 }
 
-func channelModelDefaultOptions(channelModel model.ChannelModel, spec CapabilitySpec, registries ...*protocol.Registry) (map[string]any, error) {
-	config, err := DecodeModelCapabilityConfig(channelModel.CapabilityConfigJSON)
-	if err != nil {
-		return nil, BadAuthRequest("渠道模型能力配置无效，请先修复渠道模型")
-	}
-	if config != nil {
-		config, err = NormalizeModelCapabilityConfigForModel(normalizeCapability(channelModel.Capability), string(channelModel.Protocol), firstNonEmpty(channelModel.ProviderModelKey, channelModel.ModelKey), config, registries...)
-		if err != nil {
-			return nil, err
-		}
-	}
+func channelModelDefaultOptions(channelModel model.ChannelModel, spec CapabilitySpec, config *ModelCapabilityConfig) (map[string]any, error) {
 	defaults := make(map[string]any)
 	if spec.Capability == "image" && spec.ImageParameters != nil {
 		return normalizeLogicalDefaults(spec, imageParameterDefaults(spec.ImageParameters))
 	}
-	if config != nil {
-		switch normalizeCapability(channelModel.Capability) {
-		case "image":
-			if config.Image != nil {
-				defaults["size"] = config.Image.Size.Default
-				if config.Image.Quality.Supported {
-					defaults["quality"] = config.Image.Quality.Default
-				}
-				if config.Image.TransparentBackground.Supported {
-					defaults["transparentBackground"] = config.Image.TransparentBackground.Default
-				}
-			}
-		case "video":
-			if config.Video != nil {
-				defaults["videoSeconds"] = config.Video.Duration.Default
-				defaults["vquality"] = normalizeChannelModelTierResolution(config.Video.DefaultResolution)
-				if len(config.Video.Ratios) > 0 {
-					defaults["size"] = config.Video.DefaultRatio
-				}
-				if config.Video.GenerateAudio.Supported {
-					defaults["videoGenerateAudio"] = config.Video.GenerateAudio.Default
-				}
-				if config.Video.Watermark.Supported {
-					defaults["videoWatermark"] = config.Video.Watermark.Default
-				}
-			}
+	switch spec.Capability {
+	case "image":
+		image := config.Image
+		defaults["size"] = image.Size.Default
+		if image.Quality.Supported {
+			defaults["quality"] = image.Quality.Default
+		}
+		if image.TransparentBackground.Supported {
+			defaults["transparentBackground"] = image.TransparentBackground.Default
+		}
+	case "video":
+		video := config.Video
+		defaults["videoSeconds"] = video.Duration.Default
+		defaults["vquality"] = normalizeChannelModelTierResolution(video.DefaultResolution)
+		if len(video.Ratios) > 0 {
+			defaults["size"] = video.DefaultRatio
+		}
+		if video.GenerateAudio.Supported {
+			defaults["videoGenerateAudio"] = video.GenerateAudio.Default
+		}
+		if video.Watermark.Supported {
+			defaults["videoWatermark"] = video.Watermark.Default
 		}
 	}
 	// 当渠道默认规格没有价格档时，优先选择第一个可结算档，确保初始选择可直接生成。
-	if normalizeCapability(channelModel.Capability) == "video" && channelModelPriceTierForIntent(channelModel, ModelRequestIntent{Capability: "video", Options: defaults}) == nil {
+	if spec.Capability == "video" && channelModelPriceTierForIntent(channelModel, ModelRequestIntent{Capability: "video", Options: defaults}) == nil {
 		for _, tier := range channelModel.PriceTiers {
 			if !tier.Enabled || !tier.PriceConfigured {
 				continue
@@ -784,7 +869,15 @@ func logicalModelNotFound(err error) bool { return errors.Is(err, gorm.ErrRecord
 // computeModelPriceDisplay 计算模型的价格展示信息
 // 返回：pricingMode, displayPrice, priceLabel
 func computeModelPriceDisplay(model model.LogicalModel, priceTiers []PublicLogicalModelPriceTier) (string, *int64, string) {
+	if model.PricePolicy == "unified" && model.BillingMode == imagebilling.Mode {
+		return "unified", nil, "按图片用量计费"
+	}
 	if model.PricePolicy == "channel" {
+		for _, tier := range priceTiers {
+			if tier.BillingMode == imagebilling.Mode {
+				return "provider", nil, "按图片用量计费"
+			}
+		}
 		// 跟随渠道价格
 		if len(priceTiers) == 0 {
 			return "provider", nil, "未配置"

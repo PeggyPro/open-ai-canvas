@@ -31,11 +31,14 @@ export type RuntimeLimits = {
     recycleBinRetentionDays?: number;
 };
 
+export type HomeHallMode = "inspirations" | "discover" | "both";
+
 export type FeatureAvailability = {
     welcomeEnabled: boolean;
     shortDramaEnabled: boolean;
     taskCenterEnabled: boolean;
     creditsEnabled: boolean;
+    teamsEnabled: boolean;
     customChannelsEnabled: boolean;
     frontendModelsEnabled: boolean;
     pluginCenterEnabled: boolean;
@@ -44,6 +47,10 @@ export type FeatureAvailability = {
     imageWorkbenchEnabled: boolean;
     videoWorkbenchEnabled: boolean;
     audioWorkbenchEnabled: boolean;
+    ecommerceEnabled: boolean;
+    ecommerceVideoEnabled: boolean;
+    localBridgeEnabled: boolean;
+    homeHallMode: HomeHallMode;
     configured?: boolean;
     updatedBy?: string;
     updatedAt?: string;
@@ -54,6 +61,7 @@ export const defaultFeatureAvailability: FeatureAvailability = {
     shortDramaEnabled: true,
     taskCenterEnabled: true,
     creditsEnabled: true,
+    teamsEnabled: false,
     customChannelsEnabled: true,
     frontendModelsEnabled: false,
     pluginCenterEnabled: true,
@@ -62,6 +70,10 @@ export const defaultFeatureAvailability: FeatureAvailability = {
     imageWorkbenchEnabled: false,
     videoWorkbenchEnabled: false,
     audioWorkbenchEnabled: false,
+    ecommerceEnabled: false,
+    ecommerceVideoEnabled: false,
+    localBridgeEnabled: false,
+    homeHallMode: "inspirations",
 };
 
 type UserStore = {

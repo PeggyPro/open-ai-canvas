@@ -1,6 +1,7 @@
 import { http } from "@/services/api/request";
 import { getResourceAccess, resolveResourceAccessURL, resourceStorageKey } from "@/services/api/resources";
 import type { GenerationTask } from "@/services/api/task-center";
+import { observeGenerationTaskStatus, observeGenerationTaskStatuses } from "@/services/generation-completion-tracker";
 
 export type WorkbenchKind = "image" | "video";
 export type WorkbenchTaskKind = WorkbenchKind | "audio";
@@ -77,6 +78,7 @@ export type WorkbenchToolDirectory = {
 };
 
 export type CreateWorkbenchTaskInput = {
+    ecommerceProjectId?: string;
     kind: WorkbenchTaskKind;
     toolId?: string;
     presetId?: string;
@@ -110,17 +112,23 @@ export type WorkbenchTaskPage = {
 export async function listWorkbenchTaskPage(kind: WorkbenchTaskKind, page = 1, pageSize = 10, signal?: AbortSignal) {
     const normalizedPage = Number.isFinite(page) ? Math.max(1, Math.trunc(page)) : 1;
     const normalizedPageSize = Number.isFinite(pageSize) ? Math.max(1, Math.min(100, Math.trunc(pageSize))) : 10;
-    return http.get<WorkbenchTaskPage>("/workbench/tasks", {
+    const result = await http.get<WorkbenchTaskPage>("/workbench/tasks", {
         params: { kind, page: normalizedPage, pageSize: normalizedPageSize },
         signal,
     });
+    observeGenerationTaskStatuses(result.active);
+    observeGenerationTaskStatuses(result.items);
+    return result;
 }
+
 export async function listWorkbenchTasks(kind: WorkbenchTaskKind, limit = 100, activeOnly = false, signal?: AbortSignal) {
     const pageSize = Number.isFinite(limit) ? Math.max(1, Math.min(100, Math.trunc(limit))) : 100;
-    return http.get<GenerationTask[]>("/workbench/tasks", {
+    const tasks = await http.get<GenerationTask[]>("/workbench/tasks", {
         params: { kind, pageSize, activeOnly: activeOnly || undefined },
         signal,
     });
+    observeGenerationTaskStatuses(tasks);
+    return tasks;
 }
 
 export async function listWorkbenchTools(kind: WorkbenchKind, signal?: AbortSignal, admin = false) {
@@ -239,18 +247,15 @@ export function setAdminWorkbenchToolEnabled(id: string, enabled: boolean) {
 export type WorkbenchTaskIntent = CreateWorkbenchTaskInput;
 
 export async function createWorkbenchTask(input: WorkbenchTaskIntent) {
-    const result = await http.post<WorkbenchTaskReceipt | WorkbenchTaskReceipt["task"]>("/workbench/tasks", input);
+    const result = await http.post<WorkbenchTaskReceipt | GenerationTask>("/workbench/tasks", input);
     const task = result && "task" in result ? result.task : result;
     if (!task?.id) throw new Error("任务已提交，但没有返回任务编号");
+    observeGenerationTaskStatus(task);
     // 与 createGenerationTask 一致：创建时积分已被预占，钱包余额需要立即刷新。
     window.dispatchEvent(new CustomEvent("wallet:updated"));
     return task;
 }
 
 export type WorkbenchTaskReceipt = {
-    task: {
-        id: string;
-        status: "queued" | "running" | "succeeded" | "failed" | "cancelled";
-        createdAt?: string;
-    };
+    task: GenerationTask;
 };

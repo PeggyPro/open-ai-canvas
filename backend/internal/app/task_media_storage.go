@@ -22,6 +22,8 @@ import (
 const mediaStagingBudget int64 = 512 << 20
 const mediaStagingTTL = 24 * time.Hour
 
+var errMediaStagingFull = errors.New("作品暂存空间不足")
+
 // 单次结果下载的时限：上游慢但一直在传输时允许跑完，长时间收不到任何字节才判定卡住。
 // 原来的固定 3 分钟总时限会让慢速结果服务器上的大图永远下载不完——每次重试都从零开始，
 // 又在差不多同一位置超时。总时限仍有上限，避免一个下载长期占住有限的保存并发槽位。
@@ -111,8 +113,11 @@ func (s *Service) newMediaTemp(limit int64) (*os.File, error) {
 		}
 		used += info.Size()
 	}
-	if limit <= 0 || limit > mediaStagingBudget || used > mediaStagingBudget-limit {
+	if limit <= 0 || limit > mediaStagingBudget {
 		return nil, errors.New("作品暂存空间不足，请稍后重试保存")
+	}
+	if used > mediaStagingBudget-limit {
+		return nil, errMediaStagingFull
 	}
 	file, err := os.CreateTemp(dir, "result-*")
 	if err != nil {
@@ -150,6 +155,10 @@ func (s *Service) stageInlineMedia(data []byte) (string, error) {
 }
 
 func (s *Service) downloadTaskMedia(ctx context.Context, config providerConfig, url, mode string) (name, mimeType string, err error) {
+	url, err = resolveProtocolMediaURL(config.BaseURL, url)
+	if err != nil {
+		return "", "", err
+	}
 	policy, err := s.RuntimePolicy()
 	if err != nil {
 		return "", "", err
@@ -181,14 +190,6 @@ func (s *Service) downloadTaskMedia(ctx context.Context, config providerConfig, 
 		}
 		recordProviderRequest(logged, started, statusCode, nil, safeErr)
 	}()
-	if _, err = ValidateOutboundURL(url); err != nil {
-		return "", "", err
-	}
-	if sameProviderOrigin(config.BaseURL, url) {
-		applyProviderAuth(req, config)
-		ApplyOutboundHeaders(req, config.Headers)
-	}
-	ApplyDefaultOutboundHeaders(req)
 	// 结果文件可能托管在渠道同域（sameProviderOrigin 时还带渠道鉴权），
 	// 渠道配置了出站代理时下载必须走同一代理，否则配代理渠道的结果无法取回。
 	proxyURL := ""
@@ -200,8 +201,16 @@ func (s *Service) downloadTaskMedia(ctx context.Context, config providerConfig, 
 			proxyURL = ch.ProxyURL
 		}
 	}
+	if _, err = ValidateOutboundURLWithProxy(url, proxyURL); err != nil {
+		return "", "", err
+	}
+	if sameProviderOrigin(config.BaseURL, url) {
+		applyProviderAuth(req, config)
+		ApplyOutboundHeaders(req, config.Headers)
+	}
+	ApplyDefaultOutboundHeaders(req)
 	// 客户端总时限与上下文一致；真正决定何时放弃的是停滞看门狗。
-	response, err := OutboundHTTPClientWithProxy(mediaDownloadMaxDuration, proxyURL).Do(req)
+	response, err := providerRequestClient(mediaDownloadMaxDuration, proxyURL, "download").Do(req)
 	if err != nil {
 		return "", "", mediaDownloadError(downloadCtx, err)
 	}
@@ -310,45 +319,43 @@ func (s *Service) storeTaskMediaFile(task *model.Task, index int, path, mimeType
 		if _, err := file.Seek(0, io.SeekStart); err != nil {
 			return nil, nil, err
 		}
-	} else if kind == "audio" || kind == "video" {
-		// Audio and video-processing duration is the source of truth for per-second
-		// settlement. The media can still be saved when ffprobe is unavailable;
-		// settlement then falls back to provider usage or moves the order to review.
-		// Video width/height come from the same probe; unknown stays 0, never a fake size.
+	} else if kind == "audio" {
+		durationMs, _ = measureAudioFile(path)
+	} else if kind == "video" {
 		if probed, probeErr := probeMediaFile(context.Background(), path); probeErr == nil {
 			durationMs = probed.DurationMs
-			if kind == "video" {
-				width, height = probed.Width, probed.Height
-			}
+			width, height = probed.Width, probed.Height
 		}
 	}
-	day, err := s.reserveGeneratedResourceQuota(task.UserID, info.Size())
+	reservationID, err := s.reserveGeneratedResourceQuota(task.UserID, info.Size())
 	if err != nil {
 		return nil, nil, err
 	}
 	committed := false
 	defer func() {
 		if !committed {
-			s.releaseUserUploadQuota(task.UserID, day, info.Size())
+			s.releaseUserUploadQuota(task.UserID, reservationID, info.Size())
 		}
 	}()
 	writeObject := s.taskMediaObjectWriter(task, path, &fallbackCause)
 	if existing == nil {
-		resource, _, err = s.storeResourceWithWriter(task.UserID, kind, "generated."+extensionFromMimeType(mimeType), mimeType, info.Size(), width, height, durationMs, file, mediaUploadKey(task.ID, index), false, writeObject)
+		resource, _, err = s.storeResourceWithWriter(task.UserID, kind, "generated."+extensionFromMimeType(mimeType), mimeType, info.Size(), width, height, durationMs, file, mediaUploadKey(task.ID, index), false, writeObject, reservationID)
 	} else {
 		// Reuse the same object key after a failed upload; no orphan per retry.
 		resource = existing
 		if resource.UserID != task.UserID || resource.Size != info.Size() || resource.MimeType != mimeType {
 			return nil, nil, errors.New("恢复文件与原始资源不一致")
 		}
-		resource.DurationMs = durationMs
+		if kind != "audio" || durationMs > 0 {
+			resource.DurationMs = durationMs
+		}
 		if kind == "video" && width > 0 && height > 0 {
 			resource.Width, resource.Height = width, height
 		}
 		resource.ETag, err = writeObject(resource, "generated."+extensionFromMimeType(mimeType), file)
 		if err == nil {
 			resource.Status, resource.Error, resource.UpdatedAt = model.ResourceStatusReady, "", time.Now()
-			err = s.saveResourceWithinStorageLimit(resource, "")
+			err = s.saveResourceWithinStorageLimit(resource, reservationID)
 		} else {
 			// 保留最近一次的存储错误，管理员排查时不必只看首次失败原因。
 			resource.Status, resource.Error, resource.UpdatedAt = model.ResourceStatusFailed, err.Error(), time.Now()
@@ -360,11 +367,13 @@ func (s *Service) storeTaskMediaFile(task *model.Task, index int, path, mimeType
 	if err != nil {
 		return nil, nil, err
 	}
-	s.commitUserUploadQuota(task.UserID, info.Size())
+	s.commitUserUploadQuota(task.UserID, info.Size(), reservationID)
 	committed = true
 	if existing != nil {
 		s.recordActivity(task.UserID, "resource", 1)
-		s.maybeStartPlaybackTranscode(resource)
+		if transcodeErr := s.maybeStartPlaybackTranscode(resource); transcodeErr != nil {
+			slog.Warn("start playback transcode failed", "resource_id", resource.ID, "error", transcodeErr)
+		}
 	}
 	return resource, fallbackCause, nil
 }
@@ -398,22 +407,28 @@ func (s *Service) cleanupMediaCheckpointFiles(task *model.Task) {
 // referencedMediaStagingNames 判断暂存文件是否仍被未完成的作品检查点引用。查询失败时
 // 把所有文件都视为仍被引用：宁可多占暂存空间，也不删掉可能是唯一副本的作品。
 func (s *Service) referencedMediaStagingNames() func(string) bool {
-	tasks, err := s.repo.TasksWithPendingMediaCheckpoint(time.Now().Add(-mediaStagingRetainedTTL))
-	if err != nil {
-		slog.Warn("media staging reference query failed", "error", err)
-		return func(string) bool { return true }
-	}
 	names := map[string]bool{}
-	for index := range tasks {
-		checkpoint, err := s.decodeMediaCheckpoint(&tasks[index])
+	afterID := ""
+	for {
+		tasks, err := s.repo.TasksWithPendingMediaCheckpoint(time.Now().Add(-mediaStagingRetainedTTL), afterID, 500)
 		if err != nil {
-			continue
+			slog.Warn("media staging reference query failed", "error", err)
+			return func(string) bool { return true }
 		}
-		for _, item := range checkpoint.Items {
-			if item.TempName != "" {
-				names[item.TempName] = true
+		for index := range tasks {
+			checkpoint, err := s.decodeMediaCheckpoint(&tasks[index])
+			if err == nil {
+				for _, item := range checkpoint.Items {
+					if item.TempName != "" {
+						names[item.TempName] = true
+					}
+				}
 			}
 		}
+		if len(tasks) < 500 {
+			break
+		}
+		afterID = tasks[len(tasks)-1].ID
 	}
 	return func(name string) bool { return names[name] }
 }

@@ -2,6 +2,7 @@
 
 import { conversationTimeFormatter, type CreationMessage } from "./creation-types";
 import { creationMessageNeedsResultSync } from "./creation-conversations";
+import { creationMessageMayHaveExternalVideoResult } from "@/lib/creation-message-recovery";
 import { useAppearanceStore } from "@/stores/use-appearance-store";
 import { AlertCircle, AlertTriangle, CircleStop, CloudOff, Copy, Download, FileText, Film, Image as ImageIcon, ImageOff, Maximize2, Music2, Pencil, RefreshCw, RotateCcw, UserRound, X, type LucideIcon, Blocks, Orbit } from "lucide-react";
 import { GenerationToolCard, type GenerationToolStatus } from "@/components/ai/generation-tool-card";
@@ -11,9 +12,10 @@ import { AIMessageMarkdown } from "@/components/ai/ai-message-markdown";
 import { WorkingDots } from "@/components/ai/working-indicator";
 import { UserAvatar } from "@/components/layout/user-avatar";
 import { generationErrorMessage } from "@/lib/generation-error";
+import { isGenerationCostUncertainError } from "@/lib/canvas/canvas-generation-batch";
 import { generationPhaseHint, generationPhaseLabel, generationPhaseStep, generationTaskPhase, generationTaskSavingState, generationTaskShowsProgress, type GenerationPhase } from "@/lib/generation-task-display";
 import { useTaskElapsed } from "@/hooks/use-task-elapsed";
-import { useEffect, useState, type CSSProperties, type ReactNode } from "react";
+import { useEffect, useState, type CSSProperties, type ReactNode, type VideoHTMLAttributes } from "react";
 import { useCopyText } from "@/hooks/use-copy-text";
 import { type CreationReference, displayCreationPrompt } from "./creation-references";
 import { useUserStore } from "@/stores/use-user-store";
@@ -29,6 +31,7 @@ import { Button } from "antd";
 import { CanvasImagePreview } from "@/components/canvas/canvas-image-preview";
 import { AppModal } from "@/components/ui/product/app-modal";
 import { creationResultEntries } from "./creation-result-urls";
+import { CREATION_IMAGE_DRAG_TYPE, type CreationImageDrag } from "./creation-reference-drop";
 
 export function CreationMessageView({
     item,
@@ -39,6 +42,8 @@ export function CreationMessageView({
     refreshingResult = false,
     onCreateVariant,
     onEditUserMessage,
+    onUseImageReference,
+    imageReferenceBusy,
     onContinueCanvas,
     openingCanvas,
 }: {
@@ -50,6 +55,8 @@ export function CreationMessageView({
     refreshingResult?: boolean;
     onCreateVariant: () => void;
     onEditUserMessage: (text: string) => void;
+    onUseImageReference: (image: CreationImageDrag) => void;
+    imageReferenceBusy?: boolean;
     onContinueCanvas: (ids?: string[]) => void;
     openingCanvas: boolean;
 }) {
@@ -128,6 +135,8 @@ export function CreationMessageView({
                         onRecoverMedia={onRecoverMedia}
                         refreshingResult={refreshingResult}
                         onCreateVariant={onCreateVariant}
+                        onUseImageReference={onUseImageReference}
+                        imageReferenceBusy={imageReferenceBusy}
                         onContinueCanvas={onContinueCanvas}
                         openingCanvas={openingCanvas}
                     />
@@ -154,7 +163,8 @@ function creationMessageState(item: CreationMessage): { tone: CreationMessageSta
     if (item.status === "cancelled") return { tone: "cancelled", label: "已停止" };
     if (item.status === "error") {
         if (creationMessageNeedsResultSync(item)) return { tone: "sync", label: "结果待同步" };
-        return item.mediaRecoverable ? { tone: "sync", label: "保存未完成" } : { tone: "error", label: "生成失败" };
+        if (item.mediaRecoverable) return { tone: "sync", label: "保存未完成" };
+        return isGenerationCostUncertainError(item.error) ? { tone: "sync", label: "费用待核对" } : { tone: "error", label: "生成失败" };
     }
     return null;
 }
@@ -180,6 +190,7 @@ function CreationSyncNotice({ refreshing, onRefresh, onRetry }: { refreshing: bo
 
 export function CreationUserMessage({ item, shotNumber, onEditUserMessage }: { item: CreationMessage; shotNumber: number; onEditUserMessage: (text: string) => void }) {
     const [previewUrl, setPreviewUrl] = useState("");
+    const [previewStorageKey, setPreviewStorageKey] = useState<string | undefined>(undefined);
     const [previewType, setPreviewType] = useState<"image" | "video">("image");
     const copyText = useCopyText();
     const visiblePrompt = displayCreationPrompt(item.content, item.references || []);
@@ -218,13 +229,14 @@ export function CreationUserMessage({ item, shotNumber, onEditUserMessage }: { i
                                 onClick={() => {
                                     if (!previewable) return;
                                     setPreviewType(kind === "video" ? "video" : "image");
+                                    setPreviewStorageKey(attachment.storageKey);
                                     setPreviewUrl(kind === "video" ? attachment.url || "" : previewUrl);
                                 }}
                                 aria-label={previewable ? `预览 ${attachment.name || "附件"}` : attachment.name || "附件"}
                                 disabled={previewable && !previewUrl}
                             >
                                 {kind === "video" ? (
-                                    <video src={attachment.url || ""} poster={url !== attachment.url ? url : undefined} muted playsInline preload="metadata" />
+                                    <CreationSignedVideo storageKey={attachment.storageKey} src={attachment.url || ""} poster={url !== attachment.url ? url : undefined} muted playsInline preload="metadata" />
                                 ) : kind === "image" ? (
                                     <CachedResourceImage storageKey={attachment.storageKey} src={imageUrl} alt={attachment.name || "附件"} width={44} height={44} loading="lazy" decoding="async" />
                                 ) : kind === "audio" ? (
@@ -254,7 +266,15 @@ export function CreationUserMessage({ item, shotNumber, onEditUserMessage }: { i
                     </button>
                 </Tooltip>
             </div>
-            <CreationMediaPreviewModal url={previewUrl} type={previewType} onClose={() => setPreviewUrl("")} />
+            <CreationMediaPreviewModal
+                url={previewUrl}
+                storageKey={previewStorageKey}
+                type={previewType}
+                onClose={() => {
+                    setPreviewUrl("");
+                    setPreviewStorageKey(undefined);
+                }}
+            />
         </article>
     );
 }
@@ -266,6 +286,8 @@ export function MediaResult({
     onRecoverMedia,
     refreshingResult = false,
     onCreateVariant,
+    onUseImageReference,
+    imageReferenceBusy,
     onContinueCanvas,
     openingCanvas,
 }: {
@@ -275,10 +297,13 @@ export function MediaResult({
     onRecoverMedia: () => void;
     refreshingResult?: boolean;
     onCreateVariant: () => void;
+    onUseImageReference: (image: CreationImageDrag) => void;
+    imageReferenceBusy?: boolean;
     onContinueCanvas: (ids?: string[]) => void;
     openingCanvas: boolean;
 }) {
     const [previewUrl, setPreviewUrl] = useState("");
+    const [previewStorageKey, setPreviewStorageKey] = useState<string | undefined>(undefined);
     const [previewType, setPreviewType] = useState<"image" | "video">("image");
     const assets = useAssetStore((state) => state.assets);
     const storedResultUrls = item.resultUrls || [];
@@ -434,6 +459,15 @@ export function MediaResult({
                                 key={`${key}:${mediaAttempts[key] || 0}`}
                                 src={url}
                                 alt="生成结果"
+                                draggable={mediaStates[key] === "loaded"}
+                                onDragStart={(event) => {
+                                    if (mediaStates[key] !== "loaded") {
+                                        event.preventDefault();
+                                        return;
+                                    }
+                                    event.dataTransfer.effectAllowed = "copy";
+                                    event.dataTransfer.setData(CREATION_IMAGE_DRAG_TYPE, JSON.stringify({ messageId: item.id, resultKey: key }));
+                                }}
                                 decoding="async"
                                 onLoad={(event) => {
                                     const { naturalWidth, naturalHeight } = event.currentTarget;
@@ -455,6 +489,13 @@ export function MediaResult({
             )}
             <div className="creation-media-actions">
                 <span>{isVideo ? "视频结果" : `${displayResultUrls.length} 张图片`}</span>
+                {item.mode === "image" && item.status === "done"
+                    ? resultEntries.map(({ key }, index) => (
+                          <Button key={key} type="link" size="small" disabled={imageReferenceBusy} onClick={() => onUseImageReference({ messageId: item.id, resultKey: key })}>
+                              {displayResultUrls.length === 1 ? "用作参考图" : `用作参考图 ${index + 1}`}
+                          </Button>
+                      ))
+                    : null}
                 <Button type="link" size="small" loading={openingCanvas} disabled={!canContinueWithResults} title={canContinueWithResults ? undefined : "素材保存完成后才能转入画布"} onClick={() => onContinueCanvas(resultAssetIds)}>
                     添加到画布
                 </Button>
@@ -559,8 +600,9 @@ function creationPendingSpecs(item: CreationMessage) {
 }
 
 /**
- * 失败卡片按“下一步该做什么”分三类：
- * 作品可能已生成（页面没拿到结果）→ 重新获取；作品已生成但保存失败 → 重新保存；后端确认失败 → 重新生成。
+ * 失败卡片按“下一步该做什么”分四类：
+ * 作品可能已生成（页面没拿到结果）→ 重新获取；作品已生成但保存失败 → 重新保存；
+ * 上游网关超时等费用不确定的失败 → 先核对再决定；后端确认失败 → 重新生成。
  */
 function CreationMediaFailure({ item, refreshing, onRefresh, onRecoverMedia, onRetry }: { item: CreationMessage; refreshing: boolean; onRefresh: () => void; onRecoverMedia: () => void; onRetry: () => void }) {
     const reason = generationErrorMessage(item.error || "生成失败");
@@ -580,12 +622,13 @@ function CreationMediaFailure({ item, refreshing, onRefresh, onRecoverMedia, onR
         );
     }
     if (creationMessageNeedsResultSync(item)) {
+        const queryUpstream = creationMessageMayHaveExternalVideoResult(item);
         return (
             <CreationMediaNotice
                 tone="warning"
                 icon={CloudOff}
-                title="结果暂未同步"
-                description="作品可能已在后台生成，只是页面没有及时拿到。重新获取不会重新生成，也不会重复扣费。"
+                title={queryUpstream ? "视频结果待取回" : "结果暂未同步"}
+                description={queryUpstream ? "重新获取会查询原视频任务，取回后保存作品并按原订单结算。" : "作品可能已在后台生成，只是页面没有及时拿到。重新获取不会重新生成，也不会重复扣费。"}
                 detail={reason ? `原因：${reason}` : undefined}
                 actions={
                     <>
@@ -617,6 +660,24 @@ function CreationMediaFailure({ item, refreshing, onRefresh, onRecoverMedia, onR
                             重新生成
                         </CreationNoticeButton>
                     </>
+                }
+            />
+        );
+    }
+    // 524 这类失败是同步请求被网关截断：上游可能仍在出图并计费，原任务也没有可回查的上游任务 ID。
+    // 不能像普通失败一样把“重新生成”放在主按钮，否则一次超时会被点成两笔费用。
+    if (isGenerationCostUncertainError(item.error)) {
+        return (
+            <CreationMediaNotice
+                tone="warning"
+                icon={AlertTriangle}
+                title="上游超时，费用待核对"
+                description="这次请求可能仍在上游执行并产生费用。使用平台积分时，冻结的积分会保留到核对完成后再结算或退回；重新生成会提交新任务并再次计费。"
+                detail={reason ? `原因：${reason}` : undefined}
+                actions={
+                    <CreationNoticeButton icon={RotateCcw} onClick={onRetry}>
+                        重新生成
+                    </CreationNoticeButton>
                 }
             />
         );
@@ -668,16 +729,17 @@ export function CreationMessageReferences({ references }: { references: Creation
             {references.map((reference) => {
                 const Icon = reference.kind === "skill" ? Blocks : reference.kind === "image" ? ImageIcon : reference.kind === "video" ? Film : reference.kind === "audio" ? Music2 : FileText;
                 const imageUrl = reference.kind === "image" ? resolveResourceUrl(reference.storageKey, reference.previewUrl) : reference.previewUrl;
+                const displayLabel = reference.displayLabel || reference.label;
                 return (
-                    <span key={reference.id} className="creation-user-message-reference">
+                    <span key={reference.id} className="creation-user-message-reference" title={displayLabel}>
                         {imageUrl && reference.kind === "video" ? (
-                            <video src={imageUrl} muted playsInline preload="metadata" aria-label={reference.label} />
+                            <CreationSignedVideo storageKey={reference.storageKey} src={imageUrl} muted playsInline preload="metadata" aria-label={displayLabel} />
                         ) : imageUrl && reference.kind === "image" ? (
                             <CachedResourceImage storageKey={reference.storageKey} src={imageUrl} alt="" loading="lazy" decoding="async" />
                         ) : (
                             <Icon />
                         )}
-                        <span>{reference.label}</span>
+                        <span>{displayLabel}</span>
                     </span>
                 );
             })}
@@ -685,17 +747,43 @@ export function CreationMessageReferences({ references }: { references: Creation
     );
 }
 
-export function CreationMediaPreviewModal({ url, type, onClose }: { url: string; type: "image" | "video"; onClose: () => void }) {
-    if (type === "image") return <CanvasImagePreview src={url} alt="媒体预览" onClose={onClose} />;
+function CreationSignedVideo({ storageKey, src = "", ...props }: Omit<VideoHTMLAttributes<HTMLVideoElement>, "src"> & { storageKey?: string; src?: string }) {
+    const resourceId = resourceIdFromStorageKey(storageKey);
+    const [resolvedSrc, setResolvedSrc] = useState(resourceId ? "" : src);
+
+    useEffect(() => {
+        if (!storageKey || !resourceId) {
+            setResolvedSrc(src);
+            return;
+        }
+        let cancelled = false;
+        void getResourceAccess(storageKey, "display", "playback")
+            .then((access) => {
+                if (!cancelled) setResolvedSrc(resolveResourceAccessURL(access.url) || src);
+            })
+            .catch(() => {
+                if (!cancelled) setResolvedSrc(src);
+            });
+        return () => {
+            cancelled = true;
+        };
+    }, [storageKey, resourceId, src]);
+
+    const effectiveSrc = resolvedSrc || (!resourceId ? src : "");
+    return <video {...props} src={effectiveSrc || undefined} />;
+}
+
+export function CreationMediaPreviewModal({ url, storageKey, type, onClose }: { url: string; storageKey?: string; type: "image" | "video"; onClose: () => void }) {
+    if (type === "image") return <CanvasImagePreview storageKey={storageKey} src={url} alt="媒体预览" onClose={onClose} />;
 
     return (
         <AppModal flush open={Boolean(url)} title={null} footer={null} centered destroyOnHidden width="min(1160px, calc(100vw - 32px))" onCancel={onClose} className="creation-media-preview-modal">
-            {url ? <video controls autoPlay className="creation-media-preview-video" src={url} /> : null}
+            {url || storageKey ? <CreationSignedVideo controls autoPlay className="creation-media-preview-video" storageKey={storageKey} src={url} /> : null}
         </AppModal>
     );
 }
 
-export function CreationAttachmentThumbnail({ item, onPreview, onRemove }: { item: CreationAttachment; onPreview: (type: "image" | "video", url: string) => void; onRemove: (id: string) => void }) {
+export function CreationAttachmentThumbnail({ item, onPreview, onRemove }: { item: CreationAttachment; onPreview: (type: "image" | "video", url: string, storageKey?: string) => void; onRemove: (id: string) => void }) {
     const kind = creationAttachmentKind(item);
     const previewable = kind === "image" || kind === "video";
     const url = (kind === "video" ? item.url : item.previewUrl) || "";
@@ -703,7 +791,7 @@ export function CreationAttachmentThumbnail({ item, onPreview, onRemove }: { ite
     const previewUrl = kind === "image" ? imageUrl : url;
     const content =
         kind === "video" ? (
-            <video src={item.url} poster={item.previewUrl !== item.url ? item.previewUrl : undefined} muted playsInline preload="metadata" aria-label={item.name} />
+            <CreationSignedVideo storageKey={item.storageKey} src={item.url} poster={item.previewUrl !== item.url ? item.previewUrl : undefined} muted playsInline preload="metadata" aria-label={item.name} />
         ) : kind === "image" ? (
             <CachedResourceImage
                 storageKey={item.storageKey}
@@ -726,14 +814,14 @@ export function CreationAttachmentThumbnail({ item, onPreview, onRemove }: { ite
     return (
         <div className="creation-reference-card-content">
             {previewable ? (
-                <button type="button" className="creation-reference-card-preview" onClick={() => onPreview(kind === "video" ? "video" : "image", previewUrl)} aria-label={`放大预览 ${item.name}`} disabled={!previewUrl}>
+                <button type="button" className="creation-reference-card-preview" title={item.name} onClick={() => onPreview(kind === "video" ? "video" : "image", previewUrl, item.storageKey)} aria-label={`放大预览 ${item.name}`} disabled={!previewUrl}>
                     {content}
                     <span aria-hidden="true">
                         <Maximize2 />
                     </span>
                 </button>
             ) : (
-                <div className="creation-reference-card-preview is-file" aria-label={item.name}>
+                <div className="creation-reference-card-preview is-file" title={item.name} aria-label={item.name}>
                     {content}
                 </div>
             )}

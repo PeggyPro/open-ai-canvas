@@ -42,6 +42,14 @@ export const CANVAS_SHORTCUTS: CanvasShortcutItem[] = [
         keywords: ["帮助", "说明", "help"],
     },
     {
+        id: "agent",
+        category: "common",
+        title: "打开或收起 Agent",
+        description: "打开后光标直接在输入框里；焦点在 Agent 里时再按一次收起",
+        keys: [[CANVAS_MODIFIER_KEY, "J"]],
+        keywords: ["助手", "AI", "对话", "agent"],
+    },
+    {
         id: "save",
         category: "common",
         title: "保存画布",
@@ -61,16 +69,16 @@ export const CANVAS_SHORTCUTS: CanvasShortcutItem[] = [
         id: "pan",
         category: "navigation",
         title: "平移视图",
-        description: "触控板双指滑动，按住空格键 / 中键拖动，或切到抓手工具后拖动画布",
-        keys: [["触控板双指"], ["Space", "左键拖动"], ["中键拖动"]],
+        description: "滚轮上下平移、Shift+滚轮左右平移，触控板双指滑动，按住空格键 / 中键拖动，或切到抓手工具后拖动画布",
+        keys: [["滚轮"], ["Shift", "滚轮"], ["触控板双指"], ["Space", "左键拖动"], ["中键拖动"]],
         keywords: ["移动", "画布", "触控板", "pan"],
     },
     {
         id: "zoom-wheel",
         category: "navigation",
         title: "缩放画布",
-        description: "以鼠标所在位置为中心缩放",
-        keys: [["滚轮"]],
+        description: "Ctrl+滚轮或触控板捏合，以鼠标所在位置为中心缩放",
+        keys: [["Ctrl", "滚轮"], ["触控板捏合"]],
         keywords: ["放大", "缩小", "zoom"],
     },
     {
@@ -94,7 +102,10 @@ export const CANVAS_SHORTCUTS: CanvasShortcutItem[] = [
         category: "navigation",
         title: "步进缩放画布",
         description: "按固定步长放大或缩小画布",
-        keys: [[CANVAS_MODIFIER_KEY, "+"], [CANVAS_MODIFIER_KEY, "-"]],
+        keys: [
+            [CANVAS_MODIFIER_KEY, "+"],
+            [CANVAS_MODIFIER_KEY, "-"],
+        ],
         keywords: ["放大", "缩小", "zoom"],
     },
     {
@@ -102,7 +113,12 @@ export const CANVAS_SHORTCUTS: CanvasShortcutItem[] = [
         category: "navigation",
         title: "快速调整视图",
         description: "0/1 恢复 100%，2 适应画布，3 适应选择",
-        keys: [[CANVAS_MODIFIER_KEY, "0"], [CANVAS_MODIFIER_KEY, "1"], [CANVAS_MODIFIER_KEY, "2"], [CANVAS_MODIFIER_KEY, "3"]],
+        keys: [
+            [CANVAS_MODIFIER_KEY, "0"],
+            [CANVAS_MODIFIER_KEY, "1"],
+            [CANVAS_MODIFIER_KEY, "2"],
+            [CANVAS_MODIFIER_KEY, "3"],
+        ],
         keywords: ["100%", "适应", "居中", "缩放", "fit"],
     },
     {
@@ -126,7 +142,10 @@ export const CANVAS_SHORTCUTS: CanvasShortcutItem[] = [
         category: "selection",
         title: "追加选择节点",
         description: "保留已有选择并加入更多节点",
-        keys: [["Shift", "点击"], [CANVAS_MODIFIER_KEY, "点击"]],
+        keys: [
+            ["Shift", "点击"],
+            [CANVAS_MODIFIER_KEY, "点击"],
+        ],
         keywords: ["多选", "添加", "selection"],
     },
     {
@@ -190,7 +209,10 @@ export const CANVAS_SHORTCUTS: CanvasShortcutItem[] = [
         category: "editing",
         title: "重做",
         description: "恢复刚刚撤销的画布编辑",
-        keys: [[CANVAS_MODIFIER_KEY, "Shift", "Z"], [CANVAS_MODIFIER_KEY, "Y"]],
+        keys: [
+            [CANVAS_MODIFIER_KEY, "Shift", "Z"],
+            [CANVAS_MODIFIER_KEY, "Y"],
+        ],
         keywords: ["恢复", "redo"],
     },
     {
@@ -220,9 +242,7 @@ export function filterCanvasShortcuts(query: string, category?: CanvasShortcutCa
         if (!terms.length) return true;
 
         const categoryLabel = CANVAS_SHORTCUT_CATEGORIES.find((entry) => entry.id === shortcut.category)?.label || "";
-        const searchableText = [shortcut.title, shortcut.description, categoryLabel, shortcut.keys.flat().join(" "), ...(shortcut.keywords || [])]
-            .join(" ")
-            .toLocaleLowerCase();
+        const searchableText = [shortcut.title, shortcut.description, categoryLabel, shortcut.keys.flat().join(" "), ...(shortcut.keywords || [])].join(" ").toLocaleLowerCase();
         return terms.every((term) => searchableText.includes(term));
     });
 }

@@ -81,6 +81,7 @@ func TestDramaBillingTotalsUseSettledActualAndSeparateHolds(t *testing.T) {
 		t.Fatalf("refunded order must not count: %+v", got)
 	}
 
+	seedDramaBillingTask(t, db, user, drama, "released", model.BillingOrder{Capability: "audio", AmountMicrocredits: 100_000, Status: model.BillingStatusReleased})
 	seedDramaBillingTask(t, db, user, drama, "reserved", model.BillingOrder{Capability: "video", BillingMode: "per_second", AmountMicrocredits: 1_000_000, ReservedAmountMicrocredits: 1_000_000, Status: model.BillingStatusReserved})
 	if got := dramaTotalsFor(t, repo, user, drama)[drama]; got.PipelineChargedMicrocredits != 600_000 || got.PipelineHeldMicrocredits != 1_000_000 {
 		t.Fatalf("reserved order is held at the reservation amount: %+v", got)

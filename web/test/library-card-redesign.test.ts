@@ -1,11 +1,14 @@
 import { describe, expect, test } from "bun:test";
+import { zhCN as canvasBZh } from "../src/i18n/messages/areas/canvasB/zh-CN";
 import { readFileSync } from "node:fs";
 
 import { formatAbsoluteDateTime, formatRelativeTime } from "../src/lib/relative-time";
 import { skillAccent, skillAccentNames, skillGlyph } from "../src/pages/skills/skill-catalog";
 
 const read = (path: string) => readFileSync(new URL(path, import.meta.url), "utf8");
-const css = read("../src/styles/workspace-product.css").replace(/\/\*[\s\S]*?\*\//g, "");
+const css = read("../src/styles/workspace-product.css")
+    .replace(/\/\*[\s\S]*?\*\//g, "")
+    .replace(/\s+/g, " ");
 
 describe("relative time", () => {
     const now = Date.parse("2026-10-24T12:00:00+08:00");
@@ -40,7 +43,8 @@ describe("canvas library card", () => {
     test("footer shows project ownership (or free canvas) with relative update time", () => {
         expect(card).toContain("formatRelativeTime(project.updatedAt)");
         expect(card).toContain("title={updatedTitle}");
-        expect(card).toContain('{projectName || "自由画布"}');
+        expect(card).toContain('{projectName || t("canvasB.folderCard.freeCanvas")}');
+        expect(canvasBZh.folderCard.freeCanvas).toBe("自由画布");
         expect(card).toContain("canvas-collection-badge");
         expect(page).toContain('projectName={project.projectId ? projectNames.get(project.projectId) || "未同步项目" : undefined}');
         expect(page).not.toContain("已加载全部");

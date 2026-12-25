@@ -24,8 +24,26 @@ func TestWithProviderAnalyticsUsesTaskBillingCoordinator(t *testing.T) {
 	}
 }
 
+func TestTokenAudioDefersSettlementUntilUsageIsAvailable(t *testing.T) {
+	repo := &taskBillingRepositoryStub{order: &model.BillingOrder{BillingMode: "token", Status: model.BillingStatusRunning}}
+	ctx := context.WithValue(context.Background(), providerAnalyticsKey{}, providerAnalyticsContext{
+		Billing: newTaskBillingCoordinator(repo), BillingOrderID: "tts", Capability: "audio",
+	})
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://provider.example/audio", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := settleAudioBillingBeforeProviderRequest(req, "create"); err != nil || len(repo.settleCalls) != 0 {
+		t.Fatalf("token audio must wait for usage: %v, settle calls = %v", err, repo.settleCalls)
+	}
+	repo.order.Status = model.BillingStatusReleased
+	if err := settleAudioBillingBeforeProviderRequest(req, "create"); err == nil || len(repo.settleCalls) != 0 {
+		t.Fatal("a released reservation must not authorize a new request")
+	}
+}
+
 func TestSettleAudioBillingBeforeProviderRequestOnlySettlesCreate(t *testing.T) {
-	repo := &taskBillingRepositoryStub{}
+	repo := &taskBillingRepositoryStub{order: &model.BillingOrder{BillingMode: "fixed_request", Status: model.BillingStatusRunning}}
 	billing := newTaskBillingCoordinator(repo)
 	request, err := http.NewRequest(http.MethodPost, "https://provider.example/audio", nil)
 	if err != nil {
@@ -53,7 +71,7 @@ func TestSettleAudioBillingBeforeProviderRequestOnlySettlesCreate(t *testing.T) 
 }
 
 func TestAudioBillingSettlementErrorIsUncertain(t *testing.T) {
-	billing := newTaskBillingCoordinator(&taskBillingRepositoryStub{settleErr: errors.New("billing store unavailable")})
+	billing := newTaskBillingCoordinator(&taskBillingRepositoryStub{order: &model.BillingOrder{BillingMode: "per_second", Status: model.BillingStatusRunning}, settleErr: errors.New("billing store unavailable")})
 	request, err := http.NewRequest(http.MethodPost, "https://provider.example/audio", nil)
 	if err != nil {
 		t.Fatal(err)

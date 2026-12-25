@@ -102,12 +102,6 @@ func (r *Repository) AnalyticsTasks(filter AnalyticsFilter) ([]model.Task, error
 	return tasks, query.Find(&tasks).Error
 }
 
-func (r *Repository) AnalyticsAPICallLogs(filter AnalyticsFilter) ([]model.ApiCallLog, error) {
-	var logs []model.ApiCallLog
-	query := r.apiCallLogQuery(filter)
-	return logs, query.Omit("RequestBody", "ResponseBody").Find(&logs).Error
-}
-
 // PublicModelAvailabilityLogs returns the compact, user-facing create
 // outcomes used by the model catalog availability read model. Polling,
 // downloads, uploads and local bookkeeping are deliberately excluded here.
@@ -116,7 +110,7 @@ func (r *Repository) PublicModelAvailabilityLogs(filter PublicModelAvailabilityF
 	if len(filter.ChannelIDs) == 0 || !filter.To.After(filter.From) {
 		return logs, nil
 	}
-	query := whereTimeRange(r.db.Select("channel_id", "model", "status", "created_at"), "api_call_logs.created_at", filter.From, filter.To).
+	query := whereTimeRange(r.db.Select("id", "channel_id", "model", "status", "created_at"), "api_call_logs.created_at", filter.From, filter.To).
 		Where("api_call_logs.channel_id IN ?", filter.ChannelIDs).
 		Where("api_call_logs.user_id <> ''").
 		Where("api_call_logs.model <> ''").
@@ -184,7 +178,7 @@ func (r *Repository) QueryAPICallLogs(filter APICallLogFilter) ([]model.ApiCallL
 		return nil, 0, err
 	}
 	var logs []model.ApiCallLog
-	err := r.filteredAPICallLogQuery(filter).Omit("RequestBody", "ResponseBody").Order("api_call_logs.created_at desc").Offset((filter.Page - 1) * filter.Limit).Limit(filter.Limit).Find(&logs).Error
+	err := r.filteredAPICallLogQuery(filter).Omit("RequestBody", "ResponseBody", "GenerationContentJSON").Order("api_call_logs.created_at desc").Offset((filter.Page - 1) * filter.Limit).Limit(filter.Limit).Find(&logs).Error
 	return logs, total, err
 }
 
@@ -197,7 +191,7 @@ func (r *Repository) ExportAPICallLogs(filter APICallLogFilter, limit int) ([]mo
 		query = query.Where("api_call_logs.id IN ?", filter.IDs)
 	}
 	var logs []model.ApiCallLog
-	err := query.Omit("RequestBody", "ResponseBody").Order("api_call_logs.created_at desc").Limit(limit).Find(&logs).Error
+	err := query.Omit("RequestBody", "ResponseBody", "GenerationContentJSON").Order("api_call_logs.created_at desc").Limit(limit).Find(&logs).Error
 	return logs, err
 }
 
@@ -235,11 +229,19 @@ func (r *Repository) APICallLogTasks(ids []string) ([]model.Task, error) {
 	return tasks, err
 }
 
+// 创建回执优先；旧音频任务可能只留下轮询或未标记的日志，上传回执不代表已发起生成。
+func (r *Repository) providerRequestLogs() *gorm.DB {
+	return r.db.Model(&model.ApiCallLog{}).
+		Where("TRIM(provider_request_id) <> ''").
+		Where("request_kind = 'create' OR (capability = ? AND COALESCE(request_kind, '') IN ?)", model.WorkbenchKindAudio, []string{"poll", ""}).
+		Where("COALESCE(capability, '') <> ? OR LOWER(COALESCE(path, '')) NOT LIKE ?", model.WorkbenchKindAudio, "%upload%").
+		Order("CASE WHEN request_kind = 'create' THEN 0 ELSE 1 END, created_at DESC, id DESC")
+}
+
 func (r *Repository) LatestProviderRequestIDForTask(taskID string) (string, error) {
 	var log model.ApiCallLog
-	err := r.db.Select("provider_request_id").
-		Where("task_id = ? AND provider_request_id <> '' AND (request_kind IN ? OR COALESCE(request_kind, '') = '') AND LOWER(COALESCE(path, '')) NOT LIKE ?", taskID, []string{"create", "poll"}, "%upload%").
-		Order("created_at desc").
+	err := r.providerRequestLogs().Select("provider_request_id").
+		Where("task_id = ?", taskID).
 		First(&log).Error
 	return strings.TrimSpace(log.ProviderRequestID), err
 }
@@ -254,9 +256,8 @@ func (r *Repository) LatestProviderRequestIDsForTasks(taskIDs []string) (map[str
 		return result, nil
 	}
 	var logs []model.ApiCallLog
-	err := r.db.Select("task_id", "provider_request_id", "created_at").
-		Where("task_id IN ? AND provider_request_id <> '' AND (request_kind IN ? OR COALESCE(request_kind, '') = '') AND LOWER(COALESCE(path, '')) NOT LIKE ?", taskIDs, []string{"create", "poll"}, "%upload%").
-		Order("created_at desc").
+	err := r.providerRequestLogs().Select("task_id", "provider_request_id").
+		Where("task_id IN ?", taskIDs).
 		Find(&logs).Error
 	if err != nil {
 		return nil, err
@@ -299,37 +300,31 @@ func (r *Repository) LatestAPICallForTask(taskID string) (model.ApiCallLog, erro
 		return model.ApiCallLog{}, nil
 	}
 	var log model.ApiCallLog
-	err := r.db.Select("status,status_code,error_code,error").Where("task_id = ? AND request_kind <> ?", taskID, "poll").
+	err := r.db.Select("status,status_code,error_code,error,provider_status").Where("task_id = ? AND request_kind <> ?", taskID, "poll").
 		Order("created_at DESC").Limit(1).Find(&log).Error
 	return log, err
-}
-
-// LatestAPICallStatusForTask 返回任务最近一次上游调用的 HTTP 状态码；
-// 任务没收到任何上游响应（例如网络错误）时返回 0。
-func (r *Repository) LatestAPICallStatusForTask(taskID string) (int, error) {
-	log, err := r.LatestAPICallForTask(taskID)
-	return log.StatusCode, err
-}
-
-func (r *Repository) HasAPICallLogForTask(taskID string) (bool, error) {
-	if strings.TrimSpace(taskID) == "" {
-		return false, nil
-	}
-	var count int64
-	err := r.db.Model(&model.ApiCallLog{}).Where("task_id = ?", taskID).Count(&count).Error
-	return count > 0, err
 }
 
 // HasVisibleFailedAPICallLogForTask 判断管理端默认请求明细里是否已经有这条任务的失败记录。
 // 轮询、下载、上传和本地保存默认不出现在请求日志列表，不能据此认为用户可见的失败已经被记录。
 func (r *Repository) HasVisibleFailedAPICallLogForTask(taskID string) (bool, error) {
-	if strings.TrimSpace(taskID) == "" {
+	return r.HasVisibleFailedAPICallLogForAttempt(model.Task{ID: taskID})
+}
+
+func (r *Repository) HasVisibleFailedAPICallLogForAttempt(task model.Task) (bool, error) {
+	if strings.TrimSpace(task.ID) == "" {
 		return false, nil
 	}
 	var count int64
-	err := r.db.Model(&model.ApiCallLog{}).
-		Where("task_id = ? AND status = ? AND COALESCE(request_kind, '') NOT IN ?", taskID, model.ApiCallStatusFailed, []string{"poll", "download", "upload", "local_save", "local_fallback", "offload", "register"}).
-		Count(&count).Error
+	query := r.db.Model(&model.ApiCallLog{}).
+		Where("task_id = ? AND status = ? AND COALESCE(request_kind, '') NOT IN ?", task.ID, model.ApiCallStatusFailed, []string{"poll", "download", "upload", "local_save", "local_fallback", "offload", "register"})
+	if task.BillingOrderID != "" {
+		query = query.Where("billing_order_id = ?", task.BillingOrderID)
+	}
+	if task.StartedAt != nil {
+		query = query.Where("created_at >= ?", *task.StartedAt)
+	}
+	err := query.Count(&count).Error
 	return count > 0, err
 }
 
@@ -340,7 +335,7 @@ func visibleAPICallLogQuery(query *gorm.DB) *gorm.DB {
 
 func (r *Repository) AsyncMediaAPICallRoot(log model.ApiCallLog) (*model.ApiCallLog, error) {
 	var root model.ApiCallLog
-	query := r.db.Where("capability = ? AND request_kind = ?", log.Capability, "create")
+	query := r.db.Where("capability = ? AND request_kind = ? AND method <> ?", log.Capability, "create", "INTERNAL")
 	if log.TaskID != "" {
 		query = query.Where("task_id = ?", log.TaskID)
 	} else {

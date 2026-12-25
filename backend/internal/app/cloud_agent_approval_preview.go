@@ -69,19 +69,21 @@ func prepareCloudAgentCanvasMutation(repo *repository.Repository, userID, canvas
 	}
 	beforeHash := cloudAgentCanvasHash(doc)
 	if beforeHash != args.SnapshotHash {
-		// The tool call describes concrete node/connection operations. Rebase that
-		// operation list onto the current document instead of rejecting it because
-		// an unrelated browser save advanced the canvas revision.
-		latest, latestErr := repo.CanvasProjectForUser(userID, canvasID)
-		if latestErr != nil {
-			return nil, latestErr
+		// Pure node additions can be rebased onto the current document, but edits
+		// or connections to existing nodes must not silently overwrite intervening edits.
+		for _, op := range args.Ops {
+			switch op.Type {
+			case "update_node":
+				if !cloudAgentNodeSnapshotMatches(doc, op.ID, args.SnapshotHash) {
+					return nil, cloudAgentFieldError("snapshotHash", "stale_snapshot", "目标节点在你读取之后被修改过，本次未写入；请重新读取画布后再改")
+				}
+			case "connect_nodes":
+				if !cloudAgentNodeSnapshotMatches(doc, op.FromNodeID, args.SnapshotHash) ||
+					!cloudAgentNodeSnapshotMatches(doc, op.ToNodeID, args.SnapshotHash) {
+					return nil, cloudAgentFieldError("snapshotHash", "stale_snapshot", "连线引用的节点在你读取之后被修改过，本次未写入；请重新读取画布后再连")
+				}
+			}
 		}
-		canvas = latest
-		doc, err = creationDocument(canvas.PayloadJSON)
-		if err != nil {
-			return nil, err
-		}
-		beforeHash = cloudAgentCanvasHash(doc)
 	}
 	items, err := applyCloudAgentCanvasPlan(doc, args.Ops)
 	if err != nil {
@@ -424,10 +426,9 @@ func containsStoryboardString(values []string, target string) bool {
 	return false
 }
 
-func cloudAgentCanvasAppliedPreview(preview cloudAgentApprovalPreview) cloudAgentApprovalPreview {
-	applied := preview
+func cloudAgentCanvasOperationSummaryParts(items []cloudAgentApprovalPreviewItem) []string {
 	counts := map[string]int{}
-	for _, item := range preview.Items {
+	for _, item := range items {
 		counts[item.Operation]++
 	}
 	parts := make([]string, 0, 3)
@@ -440,6 +441,12 @@ func cloudAgentCanvasAppliedPreview(preview cloudAgentApprovalPreview) cloudAgen
 	if counts["connect_nodes"] > 0 {
 		parts = append(parts, fmt.Sprintf("建立 %d 条引用连线", counts["connect_nodes"]))
 	}
+	return parts
+}
+
+func cloudAgentCanvasAppliedPreview(preview cloudAgentApprovalPreview) cloudAgentApprovalPreview {
+	applied := preview
+	parts := cloudAgentCanvasOperationSummaryParts(preview.Items)
 	if len(parts) == 0 {
 		for _, item := range preview.Items {
 			if summary := strings.TrimSpace(item.Summary); summary != "" {
@@ -468,20 +475,7 @@ func cloudAgentMediaSubmittedPreview(preview cloudAgentApprovalPreview) cloudAge
 }
 
 func cloudAgentCanvasApprovalPreview(items []cloudAgentApprovalPreviewItem) cloudAgentApprovalPreview {
-	counts := map[string]int{}
-	for _, item := range items {
-		counts[item.Operation]++
-	}
-	parts := make([]string, 0, 3)
-	if counts["add_node"] > 0 {
-		parts = append(parts, fmt.Sprintf("新增 %d 个节点", counts["add_node"]))
-	}
-	if counts["update_node"] > 0 {
-		parts = append(parts, fmt.Sprintf("修改 %d 个节点", counts["update_node"]))
-	}
-	if counts["connect_nodes"] > 0 {
-		parts = append(parts, fmt.Sprintf("建立 %d 条引用连线", counts["connect_nodes"]))
-	}
+	parts := cloudAgentCanvasOperationSummaryParts(items)
 	return cloudAgentApprovalPreview{
 		Kind: "canvas_mutation", Title: "确认画布修改",
 		Description: fmt.Sprintf("Agent 准备%s。请确认目标节点和修改字段；批准后才会写入画布。", strings.Join(parts, "，")),
@@ -497,6 +491,9 @@ func cloudAgentMediaApprovalPreview(plan *cloudAgentMediaPlan, modelName string)
 		nodeTitle = "未命名" + descriptor.Label
 	}
 	details := make([]string, 0, 6)
+	if label := args.dramaVideoApprovalLabel(); label != "" {
+		details = append(details, label)
+	}
 	if modelName != "" {
 		details = append(details, "模型："+truncateRunes(modelName, 120))
 	}
@@ -536,9 +533,18 @@ func cloudAgentMediaApprovalPreview(plan *cloudAgentMediaPlan, modelName string)
 		}
 		details = append(details, "音频："+value)
 	}
+	draft := descriptor.Label + "草稿节点已创建"
+	if len(args.ReferenceNodeIDs) > 0 || args.SourceNodeID != "" {
+		draft += "并建立引用连线"
+	}
+	title := "确认生成" + descriptor.Label
+	if args.VideoTarget != nil && args.VideoTarget.Kind == "standalone" {
+		title = "确认生成独立画布视频"
+		draft += "，未采用项目剧情段的生成依据"
+	}
 	return cloudAgentApprovalPreview{
-		Kind: "media_generation", Title: "确认生成" + descriptor.Label,
-		Description: descriptor.Label + "草稿节点和引用连线已创建，尚未提交生成。确认规格后批准才会提交收费任务；拒绝则保留草稿，结果自动回写画布。",
+		Kind: "media_generation", Title: title,
+		Description: draft + "，尚未提交生成。确认规格后批准才会提交收费任务；拒绝则保留草稿，结果自动回写画布。",
 		Items: []cloudAgentApprovalPreviewItem{{
 			Operation: "generate_media", NodeID: args.NodeID, NodeTitle: nodeTitle,
 			NodeType: descriptor.Type, NodeTypeLabel: descriptor.Label, Details: details,

@@ -5,7 +5,9 @@ export type CanvasAppearance = {
     welcomeTitle: string;
     welcomeDescription: string;
     inputPlaceholder: string;
-    avatarType: "orb" | "live2d" | "bundle";
+    avatarType: "orb" | "live2d" | "bundle" | "image";
+    avatarAssetScope?: "personal";
+    avatarImage?: string;
     live2dResourceId: string;
     live2dEntry: string;
     avatarBundleResourceId: string;
@@ -13,12 +15,13 @@ export type CanvasAppearance = {
     avatarHeight: number;
 };
 
-export type AgentAvatarState = "idle" | "queued" | "running" | "waiting_approval" | "completed" | "failed" | "cancelled" | "rejected";
+export type AgentAvatarState = "idle" | "queued" | "running" | "waiting_approval" | "waiting_user" | "completed" | "failed" | "cancelled" | "rejected";
 export const AGENT_AVATAR_STATES: { id: AgentAvatarState; label: string }[] = [
     { id: "idle", label: "待命" },
     { id: "queued", label: "排队中" },
     { id: "running", label: "运行中" },
     { id: "waiting_approval", label: "等待审批" },
+    { id: "waiting_user", label: "等待页面" },
     { id: "completed", label: "已完成" },
     { id: "failed", label: "异常" },
     { id: "cancelled", label: "已停止" },
@@ -37,11 +40,32 @@ export const DEFAULT_AGENT_AVATAR_CLIP_STATES: Record<AgentAvatarState, string> 
     queued: "sleep_loop",
     running: "working_loop",
     waiting_approval: "think",
+    waiting_user: "think",
     completed: "wave",
     failed: "wipe_sweat",
     cancelled: "lie_down",
     rejected: "think",
 };
+
+export type AgentAvatarPreset = {
+    id: string;
+    label: string;
+    description: string;
+    image: string;
+    accent: string;
+};
+
+/** 内置静态卡通形象：不依赖上传动画包，只用 WebP + CSS 呼吸。 */
+export const AGENT_AVATAR_PRESETS: AgentAvatarPreset[] = [
+    { id: "bluefox", label: "蓝狐", description: "蓝发兽耳少女，清爽活泼", image: "/doll/presets/bluefox.webp", accent: "#5d8df5" },
+    { id: "orangecat", label: "橘猫管家", description: "戴领结的圆脸橘猫，稳重机灵", image: "/doll/presets/orangecat.webp", accent: "#e48b3a" },
+    { id: "robot", label: "小绿机器人", description: "绿色圆头机器人，轻量可靠", image: "/doll/presets/robot.webp", accent: "#37b56b" },
+    { id: "whitefox", label: "白狐少年", description: "白发狐耳少年，安静温柔", image: "/doll/presets/whitefox.webp", accent: "#9aa4b2" },
+];
+
+export function agentAvatarPreset(id: string) {
+    return AGENT_AVATAR_PRESETS.find((preset) => preset.id === id);
+}
 
 export function isAgentAvatarBundleManifest(value: unknown): value is AgentAvatarBundleManifest {
     if (typeof value !== "object" || value === null) return false;
@@ -74,6 +98,7 @@ export function suggestedAgentAvatarClipStates(manifest: AgentAvatarBundleManife
         queued: suggest(["queued", "pending", "sleeploop", "sleep", "think", "idle"]),
         running: suggest(["workingloop", "runningloop", "working", "running", "workstart", "work"]),
         waiting_approval: suggest(["think", "thinking", "waiting", "wait", "idle"]),
+        waiting_user: suggest(["think", "thinking", "waiting", "wait", "idle"]),
         completed: suggest(["wave", "celebrate", "completed", "complete", "jump"]),
         failed: suggest(["wipesweat", "failed", "failure", "error", "think"]),
         cancelled: suggest(["cancelled", "canceled", "liedown", "sleep", "idle"]),
@@ -92,11 +117,13 @@ export const DEFAULT_CANVAS_APPEARANCE: CanvasAppearance = {
     live2dResourceId: "",
     live2dEntry: "",
     avatarBundleResourceId: "",
+    avatarImage: "",
     avatarClipStates: {
         idle: "idle",
         queued: "sleep_loop",
         running: "working_loop",
         waiting_approval: "think",
+        waiting_user: "think",
         completed: "wave",
         failed: "wipe_sweat",
         cancelled: "lie_down",

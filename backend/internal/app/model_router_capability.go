@@ -54,6 +54,9 @@ type ModelRequestIntent struct {
 	Operation  string         `json:"operation,omitempty"`
 	Inputs     map[string]int `json:"inputs,omitempty"`
 	Options    map[string]any `json:"options,omitempty"`
+	// ReferenceVideoDurationsMs 仅用于报价：按顺序给出参考视频时长，长度须等于 inputs.video。
+	// 真实任务不读取它，按秒计费的参考视频时长始终由后端实测。
+	ReferenceVideoDurationsMs []int64 `json:"referenceVideoDurationsMs,omitempty"`
 }
 
 // ModelRequestIntentFromTaskInput 从统一任务输入推导路由意图；它只统计实际输入和显式参数，不假设任何固定图片数或视频时长。
@@ -153,9 +156,10 @@ func normalizeModelRequestOption(name string, value any) any {
 }
 
 type CapabilityIssue struct {
-	Kind   string `json:"kind"`
-	Name   string `json:"name"`
-	Reason string `json:"reason"`
+	Kind    string `json:"kind"`
+	Name    string `json:"name"`
+	Reason  string `json:"reason"`
+	Allowed any    `json:"allowed,omitempty"`
 }
 
 type CapabilityMatch struct {
@@ -301,15 +305,16 @@ func decodeLogicalDefaults(raw string, spec CapabilitySpec) (map[string]any, err
 func MatchCapability(spec CapabilitySpec, intent ModelRequestIntent) CapabilityMatch {
 	reasons := make([]string, 0)
 	issues := make([]CapabilityIssue, 0)
-	addIssue := func(kind, name, reason string) {
+	addIssue := func(kind, name, reason string, allowed ...any) {
 		reasons = append(reasons, reason)
-		issues = append(issues, CapabilityIssue{Kind: kind, Name: name, Reason: reason})
+		var allowedValue any
+		if len(allowed) > 0 {
+			allowedValue = allowed[0]
+		}
+		issues = append(issues, CapabilityIssue{Kind: kind, Name: name, Reason: reason, Allowed: allowedValue})
 	}
 	if spec.Capability == "image" && spec.ImageParameters != nil {
-		values := make(map[string]any, len(intent.Options))
-		for name, value := range intent.Options {
-			values[name] = value
-		}
+		values := imageProtocolParameterValues(intent.Options)
 		// Size may already be encoded as a pixel preset by an older client.
 		parameters := append([]protocol.ImageParameter(nil), spec.ImageParameters...)
 		for index := range parameters {
@@ -334,7 +339,7 @@ func MatchCapability(spec CapabilitySpec, intent ModelRequestIntent) CapabilityM
 					if message == "" {
 						message = modelErr.Error()
 					}
-					addIssue("image_parameter", field, message)
+					addIssue("image_parameter", field, message, modelErr.Details["allowedValues"])
 				} else {
 					addIssue("image_parameter", "imageParameters", err.Error())
 				}
@@ -346,8 +351,12 @@ func MatchCapability(spec CapabilitySpec, intent ModelRequestIntent) CapabilityM
 	if normalizeCapability(intent.Capability) != normalizeCapability(spec.Capability) {
 		addIssue("capability", "capability", "能力类型不匹配")
 	}
-	if operation := normalizeCapabilityValue(intent.Operation); operation != "" && len(spec.Operations) > 0 && !containsNormalized(spec.Operations, operation) {
-		addIssue("operation", "operation", "不支持操作 "+intent.Operation)
+	if operation := normalizeCapabilityValue(intent.Operation); operation != "" {
+		if operation == ImageOperationLayeredGeneration && !containsNormalized(spec.Operations, operation) {
+			addIssue("operation", "operation", "当前图片模型未启用分层生成")
+		} else if len(spec.Operations) > 0 && !containsNormalized(spec.Operations, operation) {
+			addIssue("operation", "operation", "不支持操作 "+intent.Operation)
+		}
 	}
 	for inputType, count := range intent.Inputs {
 		if count < 0 {
@@ -381,10 +390,30 @@ func MatchCapability(spec CapabilitySpec, intent ModelRequestIntent) CapabilityM
 			continue
 		}
 		if !matchOptionConstraint(name, constraint, value) {
-			addIssue("option", canonical, "参数 "+capabilityOptionLabel(name)+"超出支持范围")
+			addIssue("option", canonical, "参数 "+capabilityOptionLabel(name)+"超出支持范围", optionConstraintAllowed(constraint))
 		}
 	}
 	return CapabilityMatch{Matched: len(reasons) == 0, Reasons: reasons, Issues: issues}
+}
+
+func optionConstraintAllowed(constraint OptionConstraint) any {
+	if len(constraint.Values) > 0 {
+		return append([]any(nil), constraint.Values...)
+	}
+	if constraint.Min != nil || constraint.Max != nil || constraint.Step != nil {
+		allowed := map[string]any{}
+		if constraint.Min != nil {
+			allowed["min"] = *constraint.Min
+		}
+		if constraint.Max != nil {
+			allowed["max"] = *constraint.Max
+		}
+		if constraint.Step != nil {
+			allowed["step"] = *constraint.Step
+		}
+		return allowed
+	}
+	return nil
 }
 
 // Image size intent and provider encoding share explicit preset mappings.
@@ -515,6 +544,8 @@ func capabilityOptionLabel(name string) string {
 		return "透明背景"
 	case "count":
 		return "输出数量"
+	case ImageOptionLayerCount:
+		return "图层数"
 	case "videoSeconds":
 		return "视频时长"
 	case "vquality":
@@ -654,7 +685,7 @@ func canonicalModelOptionName(capability, value string) string {
 func isCapabilityOptionFor(capability string, name string) bool {
 	switch normalizeCapability(capability) {
 	case "image":
-		return name == "size" || name == "quality" || name == "imageResolution" || name == "transparentBackground" || name == "count"
+		return name == "size" || name == "quality" || name == "imageResolution" || name == "transparentBackground" || name == "count" || name == ImageOptionLayerCount
 	case "video":
 		return name == "size" || name == "videoSeconds" || name == "vquality" || name == "videoGenerateAudio" || name == "videoWatermark" || name == "fpsBand"
 	case "audio":

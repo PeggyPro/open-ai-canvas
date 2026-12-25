@@ -101,10 +101,14 @@ func (c *taskBillingCoordinator) MarkBillingUncertain(orderID string, errorText 
 // CheckRetryEligibility 收敛失败/取消任务重试前的计费状态校验。
 //
 // 计费订单读取失败不能被当作“没有待核对订单”继续放行，否则重试可能重复扣费。
-// 仍处于 reserved/running 的订单表示上一轮账务收尾未完成，也必须先核对；
-// 只有已释放、已结算或已退款等明确终态才允许进入后续的重新计费流程。
-func (c *taskBillingCoordinator) CheckRetryEligibility(orderID string) error {
-	if strings.TrimSpace(orderID) == "" {
+// 音频在出站前结算，旧预授权尚未收尾时禁止重新提交。其他任务的残留预留
+// 由 RetryTaskWithBilling 锁定旧任务及订单后按上游证据决定能否退回。
+func (c *taskBillingCoordinator) CheckRetryEligibility(task *model.Task) error {
+	if task == nil {
+		return errTaskBillingReview
+	}
+	orderID := strings.TrimSpace(task.BillingOrderID)
+	if orderID == "" {
 		return nil
 	}
 	order, err := c.repo.BillingOrder(orderID)
@@ -115,23 +119,35 @@ func (c *taskBillingCoordinator) CheckRetryEligibility(orderID string) error {
 		return fmt.Errorf("任务计费订单不存在：%s", orderID)
 	}
 	switch order.Status {
-	case model.BillingStatusUncertain, model.BillingStatusReserved, model.BillingStatusRunning:
-		return errTaskBillingReview
-	default:
+	case model.BillingStatusSettled, model.BillingStatusRefunded, model.BillingStatusReleased:
 		return nil
+	case model.BillingStatusReserved, model.BillingStatusRunning:
+		if !taskIsAudio(task, nil) && !strings.EqualFold(strings.TrimSpace(order.Capability), "audio") {
+			return nil
+		}
 	}
+	return errTaskBillingReview
 }
 
 func (c *taskBillingCoordinator) BillingFailureRequiresReview(orderID string, taskID string, err error) bool {
 	if orderID == "" {
 		return false
 	}
-	if billingFailureUncertain(err) {
+	// 上游已明确返回失败终态时，原因里的 timeout、524 等字样是上游自述，不代表本地连接中断；
+	// 是否仍有成功的计费调用照常由下面的订单和调用日志检查决定。
+	var terminal providerTaskTerminalError
+	if !errors.As(err, &terminal) && billingFailureUncertain(err) {
 		return true
 	}
 	order, orderErr := c.repo.BillingOrder(orderID)
 	if orderErr != nil || order == nil || order.Status == model.BillingStatusUncertain {
 		return true
+	}
+	if order.BillingMode == "image_usage" {
+		var upstream providerHTTPError
+		if errors.As(err, &upstream) {
+			return true
+		}
 	}
 	hasSuccessfulCall, logErr := c.repo.TaskHasSuccessfulBillableCall(taskID)
 	return logErr != nil || hasSuccessfulCall

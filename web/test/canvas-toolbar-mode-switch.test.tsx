@@ -3,7 +3,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { Hand, MousePointer2 } from "lucide-react";
 
 import { FloatingDock } from "@/components/ui/aceternity/floating-dock";
-import { CANVAS_MODE_TOOL_ID, defaultToolbarPrefs, migrateToolbarPrefs, resolveToolbarEntries, type ToolContext, type ToolbarHandlers } from "@/lib/canvas/tool-registry";
+import { CANVAS_MODE_TOOL_ID, defaultToolbarPrefs, migrateToolbarPrefs, resolveMainToolbarLayout, resolveToolbarEntries, type ToolContext, type ToolbarHandlers } from "@/lib/canvas/tool-registry";
 
 function createMainContext(canvasTool: "move" | "box-select" = "box-select"): ToolContext {
     return {
@@ -27,6 +27,29 @@ function createMainContext(canvasTool: "move" | "box-select" = "box-select"): To
 }
 
 describe("canvas toolbar mode switch", () => {
+    test("keeps every command reachable when the phone dock has one quick action", () => {
+        const desktop = resolveMainToolbarLayout(createMainContext(), null);
+        const mobile = resolveMainToolbarLayout(createMainContext(), null, 1);
+        const commands = (layout: typeof desktop) => [...layout.dock.filter((entry) => entry.kind !== "separator"), ...layout.more, ...layout.destructive].map((entry) => entry.id).sort();
+        expect(commands(mobile)).toEqual(commands(desktop));
+        expect(mobile.dock.filter((entry) => entry.kind !== "switch" && entry.kind !== "separator")).toHaveLength(1);
+        expect(mobile.more.map((entry) => entry.id)).toEqual(expect.arrayContaining(["tool-undo", "tool-redo"]));
+    });
+    test("keeps the same toolbar slots when canvas selection changes", () => {
+        const empty = resolveToolbarEntries("main", createMainContext(), null);
+        const selected = resolveToolbarEntries("main", { ...createMainContext(), selectedCount: 3 }, null);
+        expect(selected.map((entry) => entry.id)).toEqual(empty.map((entry) => entry.id));
+        const idleDelete = empty.find((entry) => entry.id === "tool-delete");
+        const activeDelete = selected.find((entry) => entry.id === "tool-delete");
+        expect(idleDelete && "disabled" in idleDelete && idleDelete.disabled).toBe(true);
+        expect(activeDelete && "disabled" in activeDelete && activeDelete.disabled).toBe(false);
+        const idleMarkup = renderToStaticMarkup(<FloatingDock variant="toolbar" items={empty} />);
+        const selectedMarkup = renderToStaticMarkup(<FloatingDock variant="toolbar" items={selected} />);
+        expect(idleMarkup.match(/<button[^>]*aria-label="删除选中节点"[^>]*>/)?.[0]).toContain("disabled");
+        expect(selectedMarkup.match(/<button[^>]*aria-label="删除 3 个节点"[^>]*>/)?.[0]).not.toContain("disabled");
+        expect(selectedMarkup.match(/<button\b/g)?.length).toBe(idleMarkup.match(/<button\b/g)?.length);
+    });
+
     test.each(["default", "compact"] as const)("renders %s canvas modes as an icon-only segmented switch", (size) => {
         const entries = resolveToolbarEntries("main", createMainContext(), null);
         const modeSwitch = entries.find((entry) => entry.kind === "switch");
@@ -108,6 +131,15 @@ describe("canvas toolbar mode switch", () => {
         expect(entries.some((entry) => entry.id === "selection-batch-connect")).toBe(true);
         expect(entries.some((entry) => entry.id === "selection-arrange-grid")).toBe(false);
         expect(entries.some((entry) => entry.id === "selection-create-reference-group")).toBe(false);
+    });
+
+    test("shows the collage action when the canvas supplies an image selection handler", () => {
+        const context = createMainContext();
+        const collageId = "selection-create-image-collage";
+        expect(resolveToolbarEntries("selection", context, null).some((entry) => entry.id === collageId)).toBe(false);
+
+        context.handlers.onCreateImageCollage = () => {};
+        expect(resolveToolbarEntries("selection", context, null).some((entry) => entry.id === collageId)).toBe(true);
     });
 
     test("renders the pill switch with an active circular thumb", () => {

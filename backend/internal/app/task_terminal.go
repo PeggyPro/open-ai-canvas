@@ -128,8 +128,9 @@ func (c *taskTerminalCoordinator) markPreparationFailure(task *model.Task, stage
 }
 
 func (c *taskTerminalCoordinator) persistBillingCleanupFailure(task *model.Task, billingErr error) error {
-	if billingErr == nil {
-		return nil
+	// 非音频保留原执行诊断，供重试事务锁定旧单后核实是否确实未提交。
+	if billingErr == nil || !taskIsAudio(task, nil) {
+		return billingErr
 	}
 	diagnostic := taskExecutionDiagnostic(task)
 	if diagnostic == nil {
@@ -154,8 +155,6 @@ func (c *taskTerminalCoordinator) persistBillingCleanupFailure(task *model.Task,
 	return billingErr
 }
 
-// handleExecutionFailure 返回 nil 仅表示取消已被正常收尾；普通失败仍返回原始错误，
-// 让 worker 保留重试/监控所需的失败语义。
 func audioPlatformRetryAllowed(err error) bool {
 	if err == nil {
 		return false
@@ -292,8 +291,15 @@ func providerErrorLooksPlatformFailure(message string) bool {
 	return false
 }
 
+// handleExecutionFailure 返回 nil 仅表示取消已被正常收尾；普通失败仍返回原始错误。
 func (c *taskTerminalCoordinator) handleExecutionFailure(task *model.Task, err error, providerSucceeded bool, channelSlotFailedBeforeRequest bool) error {
-	requestNotStarted := channelSlotFailedBeforeRequest || providerRequestDefinitelyNotSubmitted(err)
+	audio := taskIsAudio(task, nil)
+	// 轮询或下载请求未出站，并不能推翻此前创建请求已经被受理的证据。
+	requestNotStarted := channelSlotFailedBeforeRequest || (audio && providerRequestDefinitelyNotSubmitted(err))
+	failedAfterAcceptance := audio && requestNotStarted && (providerSucceeded || task.ProviderRequestID != "" || task.PollStage == "accepted" || task.PollStage == "poll" || task.MediaRecoveryJSON != "")
+	if failedAfterAcceptance {
+		requestNotStarted = false
+	}
 	if errors.Is(err, context.Canceled) {
 		// 用户取消会先把数据库任务置为 cancelled，再停止 worker context。
 		// 此时不再重复退款/核对，只补齐 worker 侧的回放和日志收尾。
@@ -343,7 +349,7 @@ func (c *taskTerminalCoordinator) handleExecutionFailure(task *model.Task, err e
 	}
 	var settlementErr billingSettlementError
 	requiresReview := providerSucceeded || errors.As(err, &settlementErr) || (!requestNotStarted && c.billing.BillingFailureRequiresReview(task.BillingOrderID, task.ID, err))
-	platformRetry := taskIsAudio(task, nil) && !requiresReview && audioPlatformRetryAllowed(err)
+	platformRetry := audio && !requiresReview && !failedAfterAcceptance && audioPlatformRetryAllowed(err)
 	retryClass := "new_generation_authorization"
 	if platformRetry {
 		retryClass = "platform_retry"

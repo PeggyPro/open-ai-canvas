@@ -109,11 +109,11 @@ func allSurfaces() []Surface {
 }
 
 func metadata(id, name, vendor string, capability Capability, create, poll, contentType string) Metadata {
-	return Metadata{ID: id, Version: "1.0.0", Name: name, Vendor: vendor, Categories: []Capability{capability}, Scopes: allSurfaces(), Create: create, Poll: poll, ContentType: contentType, Enabled: true, Installable: true}
-}
-
-func mediaParams() []Parameter {
-	return []Parameter{{Name: "model", Type: "string", Required: true, Mapping: "model"}, {Name: "prompt", Type: "string", Required: true, Mapping: "prompt"}, {Name: "images", Type: "media[]", Mapping: "provider-specific"}, {Name: "imageCount", Type: "integer", Mapping: "provider-specific"}, {Name: "aspectRatio", Type: "string", Mapping: "provider-specific"}, {Name: "resolution", Type: "string", Mapping: "provider-specific"}, {Name: "quality", Type: "string", Mapping: "provider-specific"}}
+	info := Metadata{ID: id, Version: "1.0.0", Name: name, Vendor: vendor, Categories: []Capability{capability}, Scopes: allSurfaces(), Create: create, Poll: poll, ContentType: contentType, Enabled: true, Installable: true}
+	if capability == CapabilityText {
+		info.TextWire = TextWireForOperation(create)
+	}
+	return info
 }
 
 func videoParams() []Parameter {
@@ -336,6 +336,8 @@ func arkVideosAdapter() Adapter {
 func jimengVideosAdapter() Adapter {
 	info := metadata("volcengine-jimeng-video", "即梦官方视频", "Volcengine Jimeng", CapabilityVideo, "POST CVSync2AsyncSubmitTask", "POST CVSync2AsyncGetResult", "application/json + AK/SK signature")
 	info.Parameters = videoParams()
+	// 与官方插件同一鉴权声明：宿主据此要求渠道同时配置 Access Key 和 Secret Key。
+	info.Auth = ManifestAuth{Type: "volcengine-v4", Field: "apiKey", SecretField: "secretKey", Service: "cv", Region: "cn-north-1"}
 	return videoAdapterWithPoll(info, func(r GenerationRequest) (RequestSpec, error) {
 		body := map[string]any{"req_key": r.Model, "prompt": r.Prompt}
 		if len(r.Images) > 0 {
@@ -426,17 +428,6 @@ func videoAdapterWithPoll(info Metadata, create func(GenerationRequest) (Request
 
 }
 
-func asyncMediaAdapter(info Metadata, capability Capability, create func(GenerationRequest) (RequestSpec, error)) Adapter {
-	return asyncMediaAdapterWithPoll(info, capability, create, func(c PollContext) (RequestSpec, error) {
-		path := strings.TrimSpace(info.Poll)
-		if index := strings.IndexByte(path, ' '); index > 0 {
-			path = strings.TrimSpace(path[index+1:])
-		}
-		path = strings.Replace(path, "{task_id}", url.PathEscape(c.TaskID), 1)
-		return RequestSpec{Method: http.MethodGet, Path: path}, nil
-	})
-}
-
 func asyncMediaAdapterWithPoll(info Metadata, capability Capability, create func(GenerationRequest) (RequestSpec, error), poll func(PollContext) (RequestSpec, error)) Adapter {
 	return builtinAdapter{
 		info: info, create: create, parseCreate: parseAsyncCreate, poll: poll,
@@ -486,43 +477,6 @@ func parseClaudeResponse(payload map[string]any) (CreateResult, error) {
 		}
 	}
 	return CreateResult{Status: StatusSucceeded, Result: &Result{Text: text, Usage: object(payload["usage"])}}, nil
-}
-
-func parseImageResponse(payload map[string]any) (CreateResult, error) {
-	values, _ := payload["data"].([]any)
-	images := make([]MediaReference, 0, len(values))
-	for _, item := range values {
-		media, _ := item.(map[string]any)
-		if value := firstString(media, "url"); value != "" {
-			images = append(images, MediaReference{URL: value, Kind: "image"})
-			continue
-		}
-		if value := firstString(media, "b64_json", "data"); value != "" {
-			if !strings.HasPrefix(value, "data:") {
-				value = "data:image/png;base64," + value
-			}
-			images = append(images, MediaReference{DataURL: value, Kind: "image"})
-		}
-	}
-	if len(images) == 0 {
-		return CreateResult{}, fmt.Errorf("image response has no image data")
-	}
-	return CreateResult{Status: StatusSucceeded, Result: &Result{Images: images}}, nil
-}
-
-func parseJiMengCreate(payload map[string]any) (CreateResult, error) {
-	id := firstString(payload, "task_id", "taskId", "id")
-	if data := object(payload["data"]); data != nil {
-		id = defaultValue(firstString(data, "task_id", "taskId", "id"), id)
-	}
-	if id == "" {
-		return CreateResult{}, fmt.Errorf("Jimeng response has no task id")
-	}
-	return CreateResult{TaskID: id, Status: StatusPending}, nil
-}
-
-func parseJiMengPoll(c PollContext, payload map[string]any) (PollResult, error) {
-	return parseAsyncMediaPoll(c, payload, CapabilityImage)
 }
 
 func parseGeminiVeoCreate(payload map[string]any) (CreateResult, error) {
@@ -585,14 +539,14 @@ func geminiVeoVideos(response map[string]any) []MediaReference {
 
 func parseAsyncCreate(payload map[string]any) (CreateResult, error) {
 	id := firstString(payload, "id", "task_id", "taskId", "request_id")
-	status := normalizeStatus(firstString(payload, "status", "state"))
+	status := NormalizeStatus(firstString(payload, "status", "state"))
 	if task := object(payload["task"]); task != nil {
 		id = defaultValue(firstString(task, "id", "task_id", "taskId", "request_id"), id)
-		status = normalizeStatus(defaultValue(firstString(task, "status", "state"), string(status)))
+		status = NormalizeStatus(defaultValue(firstString(task, "status", "state"), string(status)))
 	}
 	if data := object(payload["data"]); data != nil {
 		id = defaultValue(firstString(data, "id", "task_id", "taskId", "request_id"), id)
-		status = normalizeStatus(defaultValue(firstString(data, "status", "state"), string(status)))
+		status = NormalizeStatus(defaultValue(firstString(data, "status", "state"), string(status)))
 	}
 	if id == "" {
 		return CreateResult{}, fmt.Errorf("async response has no task id")
@@ -607,14 +561,14 @@ func parseAsyncMediaPoll(c PollContext, payload map[string]any, capability Capab
 	if capability != CapabilityImage && capability != CapabilityVideo && capability != CapabilityAudio {
 		return PollResult{}, fmt.Errorf("unsupported async media capability %q", capability)
 	}
-	status := normalizeStatus(firstString(payload, "status", "state", "task_status"))
+	status := NormalizeStatus(firstString(payload, "status", "state", "task_status"))
 	if task := object(payload["task"]); task != nil {
-		status = normalizeStatus(defaultValue(firstString(task, "status", "state"), string(status)))
+		status = NormalizeStatus(defaultValue(firstString(task, "status", "state"), string(status)))
 		payload = mergeMaps(task, payload)
 	}
 	if data := object(payload["data"]); data != nil {
 		payload = mergeMaps(data, payload)
-		status = normalizeStatus(defaultValue(firstString(data, "status", "state"), string(status)))
+		status = NormalizeStatus(defaultValue(firstString(data, "status", "state"), string(status)))
 	}
 	if status == "" {
 		status = StatusProcessing
@@ -650,25 +604,19 @@ func parseAsyncMediaPoll(c PollContext, payload map[string]any, capability Capab
 	return PollResult{TaskID: defaultValue(firstString(payload, "id", "task_id", "taskId"), c.TaskID), Status: status, Result: result, Message: firstString(payload, "message", "error", "fail_reason")}, nil
 }
 
-func parseAudioResponse(payload map[string]any) (CreateResult, error) {
-	value := firstString(payload, "url", "audio_url", "data")
-	if value == "" {
-		return CreateResult{}, fmt.Errorf("audio response has no result")
-	}
-	return CreateResult{Status: StatusSucceeded, Result: &Result{Audios: []MediaReference{{URL: value, Kind: "audio"}}}}, nil
-}
-
-func normalizeStatus(raw string) Status {
+// NormalizeStatus 是上游任务状态词表的唯一来源。宿主的调用日志、取消回查等旁路判断必须复用它，
+// 不能各自维护一份 failed/cancelled 列表，否则同一份响应会被任务和账单判成不同终态。
+func NormalizeStatus(raw string) Status {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
 	case "queued", "pending", "created", "submitted", "in_queue", "task_status_queued":
 		return StatusPending
-	case "running", "processing", "in_progress", "executing", "task_status_running":
+	case "running", "processing", "in_progress", "executing", "task_status_running", "task_status_processing":
 		return StatusProcessing
 	case "succeeded", "success", "completed", "complete", "done", "task_status_succeed":
 		return StatusSucceeded
 	case "cancelled", "canceled", "aborted":
 		return StatusCancelled
-	case "failed", "failure", "error", "expired":
+	case "failed", "failure", "error", "expired", "task_status_failed":
 		return StatusFailed
 	default:
 		return ""

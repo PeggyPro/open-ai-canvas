@@ -22,6 +22,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"log"
 	"strings"
 	"time"
 
@@ -126,7 +127,7 @@ func cloudAgentPiResumePromptDeliversInterjection(state *cloudAgentRuntime) bool
 // cloudAgentPiRunAtFinalAnswer 运行是否停在「模型已给出最终回答」的边界：
 // 没有挂起的工具批次、任务或审批，canonical 最后一条是不带工具调用的助手回复。
 func cloudAgentPiRunAtFinalAnswer(state *cloudAgentRuntime) bool {
-	if state == nil || state.ActiveTaskID != "" || state.MediaTaskID != "" || state.Approval != nil || state.ContextCompaction != nil {
+	if state == nil || state.ActiveTaskID != "" || state.MediaTaskID != "" || state.Approval != nil || state.ContextCompaction != nil || cloudAgentMediaBatchActive(state) {
 		return false
 	}
 	if state.CallIndex < len(state.Calls) {
@@ -153,10 +154,12 @@ func (s *Service) settleCloudAgentPiFinalAnswer(userID, runID string) {
 	for attempt := 0; attempt < cloudAgentInterjectionAttempts; attempt++ {
 		run, err := s.repo.CloudAgent(userID, runID)
 		if err != nil {
+			log.Printf("pi final answer settle load run %s failed: %v", runID, err)
 			return
 		}
 		state, err := cloudAgentDecode(run)
 		if err != nil {
+			log.Printf("pi final answer settle decode run %s failed: %v", runID, err)
 			return
 		}
 		if cloudAgentRunTerminal(run.Status) || run.Status == "waiting_approval" || run.Status == "waiting_user" {
@@ -175,6 +178,9 @@ func (s *Service) settleCloudAgentPiFinalAnswer(userID, runID string) {
 			return cloudAgentSave(current, &state)
 		})
 		if !errors.Is(err, repository.ErrCreationConflict) {
+			if err != nil {
+				log.Printf("pi final answer settle persist run %s failed: %v", runID, err)
+			}
 			return
 		}
 	}

@@ -18,6 +18,7 @@ const (
 	FeatureShortDrama            = "shortDrama"
 	FeatureTaskCenter            = "taskCenter"
 	FeatureCredits               = "credits"
+	FeatureTeams                 = "teams"
 	FeatureCustomChannels        = "customChannels"
 	FeatureFrontendModels        = "frontendModels"
 	FeaturePluginCenter          = "pluginCenter"
@@ -27,22 +28,43 @@ const (
 	FeatureImageWorkbench        = "imageWorkbench"
 	FeatureVideoWorkbench        = "videoWorkbench"
 	FeatureAudioWorkbench        = "audioWorkbench"
+	FeatureEcommerce             = "ecommerce"
+	FeatureEcommerceVideo        = "ecommerceVideo"
+	FeatureLocalBridge           = "localBridge"
+
+	HomeHallModeInspirations = "inspirations"
+	HomeHallModeDiscover     = "discover"
+	HomeHallModeBoth         = "both"
 )
 
+func IsValidHomeHallMode(mode string) bool {
+	switch strings.TrimSpace(mode) {
+	case HomeHallModeInspirations, HomeHallModeDiscover, HomeHallModeBoth:
+		return true
+	default:
+		return false
+	}
+}
+
 type FeatureAvailability struct {
-	WelcomeEnabled               bool `json:"welcomeEnabled"`
-	ShortDramaEnabled            bool `json:"shortDramaEnabled"`
-	TaskCenterEnabled            bool `json:"taskCenterEnabled"`
-	CreditsEnabled               bool `json:"creditsEnabled"`
-	CustomChannelsEnabled        bool `json:"customChannelsEnabled"`
-	FrontendModelsEnabled        bool `json:"frontendModelsEnabled"`
-	PluginCenterEnabled          bool `json:"pluginCenterEnabled"`
-	SystemPluginsVisibleToUsers  bool `json:"systemPluginsVisibleToUsers"`
-	InspirationSourcesVisible    bool `json:"inspirationSourcesVisible"`
-	TimelineTranscriptionEnabled bool `json:"timelineTranscriptionEnabled"`
-	ImageWorkbenchEnabled        bool `json:"imageWorkbenchEnabled"`
-	VideoWorkbenchEnabled        bool `json:"videoWorkbenchEnabled"`
-	AudioWorkbenchEnabled        bool `json:"audioWorkbenchEnabled"`
+	WelcomeEnabled               bool   `json:"welcomeEnabled"`
+	ShortDramaEnabled            bool   `json:"shortDramaEnabled"`
+	TaskCenterEnabled            bool   `json:"taskCenterEnabled"`
+	CreditsEnabled               bool   `json:"creditsEnabled"`
+	TeamsEnabled                 bool   `json:"teamsEnabled"`
+	CustomChannelsEnabled        bool   `json:"customChannelsEnabled"`
+	FrontendModelsEnabled        bool   `json:"frontendModelsEnabled"`
+	PluginCenterEnabled          bool   `json:"pluginCenterEnabled"`
+	SystemPluginsVisibleToUsers  bool   `json:"systemPluginsVisibleToUsers"`
+	InspirationSourcesVisible    bool   `json:"inspirationSourcesVisible"`
+	TimelineTranscriptionEnabled bool   `json:"timelineTranscriptionEnabled"`
+	ImageWorkbenchEnabled        bool   `json:"imageWorkbenchEnabled"`
+	VideoWorkbenchEnabled        bool   `json:"videoWorkbenchEnabled"`
+	AudioWorkbenchEnabled        bool   `json:"audioWorkbenchEnabled"`
+	EcommerceEnabled             bool   `json:"ecommerceEnabled"`
+	EcommerceVideoEnabled        bool   `json:"ecommerceVideoEnabled"`
+	LocalBridgeEnabled           bool   `json:"localBridgeEnabled"`
+	HomeHallMode                 string `json:"homeHallMode"`
 }
 
 type PublicFeatureAvailability struct {
@@ -53,12 +75,13 @@ type PublicFeatureAvailability struct {
 }
 
 func DefaultFeatureAvailability() FeatureAvailability {
-	// 缺少配置代表尚未由运维接管；前台模型需要明确配置后才开放。
+	// 缺少配置时沿用产品默认值。团队空间须由管理员明确开启。
 	return FeatureAvailability{
 		WelcomeEnabled:               true,
 		ShortDramaEnabled:            true,
 		TaskCenterEnabled:            true,
 		CreditsEnabled:               true,
+		TeamsEnabled:                 false,
 		CustomChannelsEnabled:        true,
 		FrontendModelsEnabled:        false,
 		PluginCenterEnabled:          true,
@@ -68,6 +91,10 @@ func DefaultFeatureAvailability() FeatureAvailability {
 		ImageWorkbenchEnabled:        false,
 		VideoWorkbenchEnabled:        false,
 		AudioWorkbenchEnabled:        false,
+		EcommerceEnabled:             false,
+		EcommerceVideoEnabled:        false,
+		LocalBridgeEnabled:           false,
+		HomeHallMode:                 HomeHallModeInspirations,
 	}
 }
 
@@ -94,6 +121,16 @@ func (s *Service) UpdateFeatureAvailability(actor *model.User, value FeatureAvai
 	if err != nil {
 		return nil, err
 	}
+	if strings.TrimSpace(value.HomeHallMode) == "" {
+		value.HomeHallMode = before.HomeHallMode
+		if !IsValidHomeHallMode(value.HomeHallMode) {
+			value.HomeHallMode = HomeHallModeInspirations
+		}
+	} else if !IsValidHomeHallMode(value.HomeHallMode) {
+		return nil, kernel.BadAuthRequest("首页发现板块模式无效")
+	} else {
+		value.HomeHallMode = strings.TrimSpace(value.HomeHallMode)
+	}
 	encoded, err := json.Marshal(value)
 	if err != nil {
 		return nil, err
@@ -116,6 +153,10 @@ func (s *Service) FeatureEnabled(feature string) (bool, error) {
 	if err != nil {
 		return false, err
 	}
+	return value.Enabled(feature)
+}
+
+func (value FeatureAvailability) Enabled(feature string) (bool, error) {
 	switch feature {
 	case FeatureShortDrama:
 		return value.ShortDramaEnabled, nil
@@ -123,6 +164,8 @@ func (s *Service) FeatureEnabled(feature string) (bool, error) {
 		return value.TaskCenterEnabled, nil
 	case FeatureCredits:
 		return value.CreditsEnabled, nil
+	case FeatureTeams:
+		return value.TeamsEnabled, nil
 	case FeatureCustomChannels:
 		return value.CustomChannelsEnabled, nil
 	case FeatureFrontendModels:
@@ -141,6 +184,12 @@ func (s *Service) FeatureEnabled(feature string) (bool, error) {
 		return value.VideoWorkbenchEnabled, nil
 	case FeatureAudioWorkbench:
 		return value.AudioWorkbenchEnabled, nil
+	case FeatureEcommerce:
+		return value.EcommerceEnabled, nil
+	case FeatureEcommerceVideo:
+		return value.EcommerceVideoEnabled, nil
+	case FeatureLocalBridge:
+		return value.LocalBridgeEnabled, nil
 	default:
 		return false, errors.New("未知功能开放配置")
 	}
@@ -161,6 +210,10 @@ func (s *Service) RequireFeature(feature string) error {
 		return kernel.Forbidden("任务中心暂未开放")
 	case FeatureCredits:
 		return kernel.Forbidden("积分功能暂未开放")
+	case FeatureTeams:
+		err := kernel.Forbidden("团队空间暂未开放")
+		err.Reason = "team_feature_disabled"
+		return err
 	case FeatureCustomChannels:
 		return kernel.Forbidden("自定义渠道暂未开放")
 	case FeatureFrontendModels:
@@ -179,6 +232,14 @@ func (s *Service) RequireFeature(feature string) error {
 		return kernel.Forbidden("视频暂未开放")
 	case FeatureAudioWorkbench:
 		return kernel.Forbidden("音频生成暂未开放")
+	case FeatureEcommerce:
+		return kernel.Forbidden("电商创作暂未开放")
+	case FeatureEcommerceVideo:
+		return kernel.Forbidden("电商视频暂未开放")
+	case FeatureLocalBridge:
+		err := kernel.Forbidden("本地连接功能暂未开放")
+		err.Reason = "bridge_feature_disabled"
+		return err
 	default:
 		return kernel.Forbidden("该功能暂未开放")
 	}
@@ -192,10 +253,13 @@ func (s *Service) readFeatureAvailability() (*model.SystemSetting, FeatureAvaila
 	if err != nil {
 		return nil, FeatureAvailability{}, err
 	}
-	// 以全开放默认值为基底，避免已有三字段配置在升级后因缺少新字段而意外关闭功能。
+	// 升级时缺少的字段沿用各自的产品默认值。
 	value := DefaultFeatureAvailability()
 	if strings.TrimSpace(setting.ValueJSON) == "" || json.Unmarshal([]byte(setting.ValueJSON), &value) != nil {
 		return nil, FeatureAvailability{}, errors.New("功能开放配置格式无效")
+	}
+	if !IsValidHomeHallMode(value.HomeHallMode) {
+		value.HomeHallMode = HomeHallModeInspirations
 	}
 	return setting, value, nil
 }

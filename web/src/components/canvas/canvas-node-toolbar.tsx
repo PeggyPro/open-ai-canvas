@@ -3,11 +3,12 @@ import { App, Button, Input, Modal, Tag } from "antd";
 import { AntTooltip as Tooltip } from "@/components/ui/base/tooltip/ant-tooltip";
 import { CanvasAnchoredDropdown as Dropdown } from "./canvas-anchored-dropdown";
 import type { MenuProps } from "antd";
-import { Camera, Check, ChevronDown, ChevronRight, Ellipsis, Grid3x3, Palette, Plus, SlidersHorizontal, Wrench } from "lucide-react";
+import { Camera, Check, ChevronDown, ChevronRight, Ellipsis, Palette, Plus, SlidersHorizontal, Wrench } from "lucide-react";
 
 import { canvasDockStyle } from "@/lib/canvas/canvas-aceternity-style";
+import { CANVAS_THUMBNAIL_WIDTH } from "@/lib/canvas/canvas-node-lod";
 import { avoidCanvasNodePanels, canvasNodePanelBounds, canvasOverlayBounds, canvasToolbarLayoutLevel, observeCanvasOverlayBounds, subscribeCanvasNodePanelBounds } from "@/lib/canvas/canvas-overlay-layout";
-import { ASSET_CATEGORY_OPTIONS } from "@/lib/asset-category";
+import { ASSET_ASSIGNABLE_CATEGORY_OPTIONS } from "@/lib/asset-category";
 import { canvasThemes } from "@/lib/canvas-theme";
 import { resolveNodeToolbarPlacement, resolveToolbarTools, type NodeToolbarGroup, type ToolContext, type ToolbarHandlers } from "@/lib/canvas/tool-registry";
 import { subscribeCanvasGraphicsViewportPreview, subscribeCanvasNodeDragPreview } from "@/lib/canvas/canvas-live-viewport";
@@ -23,14 +24,17 @@ import { useEffectiveConfig } from "@/stores/use-config-store";
 import { CanvasNodeType, type CanvasNodeData, type CanvasNodeMetadata, type CanvasWorkspaceMode, type Position, type ViewportTransform } from "@/types/canvas";
 import { buildImageToolbarTools } from "./canvas-image-toolbar-tools";
 import { CanvasGridSplitPicker } from "./canvas-grid-split-picker";
+import { CanvasNineGridPicker } from "./canvas-nine-grid-picker";
+import { CanvasToolMenuOption, CanvasToolMenuSurface } from "./canvas-tool-menu";
 import { useCanvasNodeResizeMotion } from "./canvas-node-resize-motion";
 
 type CanvasNodeToolbarProps = {
     node: CanvasNodeData | null;
     viewport: ViewportTransform;
     containerRef: RefObject<HTMLDivElement | null>;
-    onKeep: (nodeId: string) => void;
-    onLeave: () => void;
+    /** 只读画布按悬停显示，编辑画布由单选状态控制。 */
+    onKeep?: (nodeId: string) => void;
+    onLeave?: () => void;
     onInfo: (node: CanvasNodeData) => void;
     onEditText: (node: CanvasNodeData) => void;
     onDecreaseFont: (node: CanvasNodeData) => void;
@@ -42,6 +46,7 @@ type CanvasNodeToolbarProps = {
     onGenerateImage: (node: CanvasNodeData) => void;
     onUpload: (node: CanvasNodeData) => void;
     onDownload: (node: CanvasNodeData) => void;
+    onDownloadSubtitles?: (node: CanvasNodeData) => void;
     onSaveAsset: (node: CanvasNodeData) => void;
     onRegionEdit: (node: CanvasNodeData) => void;
     onRemoveBackground: (node: CanvasNodeData) => void;
@@ -62,10 +67,12 @@ type CanvasNodeToolbarProps = {
     onViewImage: (node: CanvasNodeData) => void;
     onExtractVideoFrames: (node: CanvasNodeData) => void;
     onExtractAudioFromVideo: (node: CanvasNodeData) => void;
+    onSeparateAudio?: (node: CanvasNodeData) => void;
+    onUpgradeVideoDraft?: (node: CanvasNodeData) => void;
+    onRemakeVideo?: (node: CanvasNodeData) => void;
     onTrimVideoSegments: (node: CanvasNodeData) => void;
     onEnhanceVideo?: (node: CanvasNodeData) => void;
-    onSubtitles: (node: CanvasNodeData) => void;
-    onTimeline: (node: CanvasNodeData) => void;
+    onDepthVideo?: (node: CanvasNodeData) => void;
     onVersions?: (node: CanvasNodeData) => void;
     onAdoptToDrama?: (node: CanvasNodeData) => void;
     onRefreshFromDrama?: (node: CanvasNodeData) => void;
@@ -83,7 +90,7 @@ type CanvasNodeToolbarProps = {
 
 type CanvasAssetCategory = NonNullable<NonNullable<CanvasNodeData["metadata"]>["assetCategory"]>;
 
-const assetCategoryOptions: Array<{ value: CanvasAssetCategory; label: string }> = ASSET_CATEGORY_OPTIONS;
+const assetCategoryOptions: Array<{ value: CanvasAssetCategory; label: string }> = ASSET_ASSIGNABLE_CATEGORY_OPTIONS;
 
 type ToolbarTool = {
     section?: string;
@@ -116,6 +123,7 @@ export function CanvasNodeToolbar({
     onGenerateImage,
     onUpload,
     onDownload,
+    onDownloadSubtitles,
     onSaveAsset,
     onRegionEdit,
     onRemoveBackground,
@@ -136,10 +144,12 @@ export function CanvasNodeToolbar({
     onViewImage,
     onExtractVideoFrames,
     onExtractAudioFromVideo,
+    onSeparateAudio,
+    onUpgradeVideoDraft,
+    onRemakeVideo,
     onTrimVideoSegments,
     onEnhanceVideo,
-    onSubtitles,
-    onTimeline,
+    onDepthVideo,
     onVersions,
     onAdoptToDrama,
     onRefreshFromDrama,
@@ -156,7 +166,11 @@ export function CanvasNodeToolbar({
 }: CanvasNodeToolbarProps) {
     const [openMenuId, setOpenMenuId] = useState<string | null>(null);
     const [containerWidth, setContainerWidth] = useState(1000);
-    const [layoutLevel, setLayoutLevel] = useState(0);
+    // 小图即使在宽屏上也只展开常用工具，按提交后的缩放比例切档。
+    const imageWidth = node?.type === CanvasNodeType.Image ? node.width * viewport.k : Infinity;
+    const minimumLevel = imageWidth < CANVAS_THUMBNAIL_WIDTH ? 2 : imageWidth < 320 ? 1 : 0;
+    const [fitLevel, setFitLevel] = useState(0);
+    const layoutLevel = Math.max(minimumLevel, fitLevel);
     const measuredToolbarWidths = useRef<number[]>([0, 0, 0]);
     const [anchor, setAnchor] = useState<{ left: number; top: number } | null>(null);
     const toolbarRef = useRef<HTMLDivElement>(null);
@@ -171,10 +185,10 @@ export function CanvasNodeToolbar({
         setOpenMenuId(null);
     }, [node?.id]);
 
-    useEffect(() => {
+    useLayoutEffect(() => {
         measuredToolbarWidths.current = [0, 0, 0];
-        setLayoutLevel(0);
-    }, [node?.id, workspaceMode]);
+        setFitLevel(0);
+    }, [node?.id, workspaceMode, minimumLevel]);
 
     useLayoutEffect(() => {
         const container = containerRef.current;
@@ -193,8 +207,6 @@ export function CanvasNodeToolbar({
         let liveDragOffset: Position | null = null;
         let containerRect = container.getBoundingClientRect();
         let availableBounds = canvasOverlayBounds(containerRect);
-        let toolbarWidth = toolbarRef.current?.offsetWidth || 0;
-        let toolbarHeight = toolbarRef.current?.offsetHeight || 44;
         const update = () => {
             // 视口预览帧已经修改了世界层 transform；直接用节点世界坐标计算，
             // 避免随后读取 getBoundingClientRect() 强制同步布局。
@@ -205,18 +217,15 @@ export function CanvasNodeToolbar({
             const nodeLeft = liveViewport.x + (visualNode.position.x + offsetX) * scale;
             const nodeTop = liveViewport.y + (visualNode.position.y + offsetY) * scale;
             const nodeWidth = visualNode.width * scale;
-            const preferredLeft = nodeLeft + nodeWidth / 2;
-            const halfToolbar = toolbarWidth / 2;
-            const preferredAnchorLeft = Math.min(Math.max(preferredLeft, availableBounds.left + halfToolbar), Math.max(availableBounds.left + halfToolbar, availableBounds.right - halfToolbar));
-            const above = nodeTop - 30;
-            const preferredAnchorTop = Math.max(availableBounds.top + toolbarHeight, Math.min(above, availableBounds.bottom));
-            // 面板在定位时发布矩形；这里不读取 DOM，可在实时平移和尺寸收敛后继续避让。
-            const { left, top } = avoidCanvasNodePanels({ left: preferredAnchorLeft, top: preferredAnchorTop }, { width: toolbarWidth, height: toolbarHeight }, availableBounds, canvasNodePanelBounds(container));
+            // 工具条固定在节点正上方，不做视口钳制/避让移位：节点靠边时允许超出屏幕，
+            // 避免工具条被推回视口内遮盖节点；其二级菜单同样锚定工具条向上展开。
+            const left = nodeLeft + nodeWidth / 2;
+            const top = nodeTop - 30;
             if (toolbarRef.current) {
                 toolbarRef.current.style.transform = `translate3d(${left}px, ${top}px, 0)`;
                 return;
             }
-            setAnchor((current) => current?.left === left && current.top === top ? current : { left, top });
+            setAnchor((current) => (current?.left === left && current.top === top ? current : { left, top }));
         };
         const scheduleUpdate = (nextViewport?: ViewportTransform) => {
             if (nextViewport) liveViewport = nextViewport;
@@ -229,13 +238,12 @@ export function CanvasNodeToolbar({
         };
         const measure = () => {
             containerRect = container.getBoundingClientRect();
-            toolbarWidth = toolbarRef.current?.offsetWidth || 0;
-            toolbarHeight = toolbarRef.current?.offsetHeight || 44;
             const availableWidth = Math.max(0, availableBounds.right - availableBounds.left);
             const dock = toolbarRef.current?.firstElementChild as HTMLElement | null;
             if (dock) {
                 measuredToolbarWidths.current[layoutLevel] = dock.scrollWidth;
-                setLayoutLevel(canvasToolbarLayoutLevel(availableWidth, measuredToolbarWidths.current, layoutLevel));
+                const widths = measuredToolbarWidths.current;
+                setFitLevel(widths[minimumLevel] ? canvasToolbarLayoutLevel(availableWidth, widths, layoutLevel) : minimumLevel);
             }
             setContainerWidth(availableWidth);
             scheduleUpdate();
@@ -245,8 +253,10 @@ export function CanvasNodeToolbar({
         resizeObserver.observe(element);
         resizeObserver.observe(container);
         if (toolbarRef.current) resizeObserver.observe(toolbarRef.current);
-        const stopBounds = observeCanvasOverlayBounds(container, (bounds) => { availableBounds = bounds; measure(); });
-        const unsubscribePanels = subscribeCanvasNodePanelBounds(container, () => scheduleUpdate());
+        const stopBounds = observeCanvasOverlayBounds(container, (bounds) => {
+            availableBounds = bounds;
+            measure();
+        });
         const unsubscribeViewport = subscribeCanvasGraphicsViewportPreview(container, scheduleUpdate);
         const unsubscribeResize = resizeMotion?.subscribeNode(node.id, () => scheduleUpdate());
         const unsubscribeDrag = subscribeCanvasNodeDragPreview(container, (preview) => {
@@ -258,13 +268,12 @@ export function CanvasNodeToolbar({
             disposed = true;
             resizeObserver.disconnect();
             stopBounds();
-            unsubscribePanels();
             unsubscribeViewport();
             unsubscribeResize?.();
             unsubscribeDrag();
             window.removeEventListener("resize", measure);
         };
-    }, [anchor === null, containerRef, layoutLevel, node, resizeMotion, viewport.k, viewport.x, viewport.y]);
+    }, [anchor === null, containerRef, layoutLevel, minimumLevel, node, resizeMotion, viewport.k, viewport.x, viewport.y]);
 
     if (!node || !anchor) return null;
 
@@ -280,18 +289,71 @@ export function CanvasNodeToolbar({
         }
         copyText(prompt, "提示词已复制");
     };
-    const imageTools = buildImageToolbarTools(node, { onUpload, onToggleFreeResize, onAnnotate, onAnnotationEdit, onTextEdit, onRegionEdit, onRemoveBackground, onLayerDecomposition, onEmotion, onPortraitTexture, onCrop, onUpscale, onSuperResolve, onAngle, onLighting, onPanorama, onPrevis, onViewImage, onCopyPrompt: copyImagePrompt, onReversePrompt, onNineGrid });
+    const imageTools = buildImageToolbarTools(node, {
+        onUpload,
+        onToggleFreeResize,
+        onAnnotate,
+        onAnnotationEdit,
+        onTextEdit,
+        onRegionEdit,
+        onRemoveBackground,
+        onLayerDecomposition,
+        onEmotion,
+        onPortraitTexture,
+        onCrop,
+        onUpscale,
+        onSuperResolve,
+        onAngle,
+        onLighting,
+        onPanorama,
+        onPrevis,
+        onViewImage,
+        onCopyPrompt: copyImagePrompt,
+        onReversePrompt,
+    });
 
     // 构建 ToolContext——供注册表解析工具
     const nodeHoverHandlers = {
-        onNodeInfo: onInfo, onNodeDelete: onDelete, onNodeRetry: onRetry, onNodeEditText: onEditText, onNodeDecreaseFont: onDecreaseFont, onNodeIncreaseFont: onIncreaseFont,
-        onNodeToggleDialog: onToggleDialog, onNodeAnnotate: onAnnotate, onNodeGenerateImage: onGenerateImage, onNodeUpload: onUpload, onNodeDownload: onDownload,
-        onNodeSaveAsset: onSaveAsset, onNodeRegionEdit: onRegionEdit, onNodeRemoveBackground: onRemoveBackground, onNodeEmotion: onEmotion, onNodePortraitTexture: onPortraitTexture, onNodeCrop: onCrop,
-        onNodeCreateEditCopy: onCreateEditCopy, onNodeRotateImage: onRotateImage,
-        onNodeSplit: (target) => onSplit(target, { rows: 2, columns: 2 }), onNodeUpscale: onUpscale, onNodeSuperResolve: onSuperResolve, onNodeAngle: onAngle, onNodeViewImage: onViewImage,
-        onNodeExtractVideoFrames: onExtractVideoFrames, onNodeExtractAudioFromVideo: onExtractAudioFromVideo, onNodeTrimVideoSegments: onTrimVideoSegments, onNodeEnhanceVideo: onEnhanceVideo, onNodeReversePrompt: onReversePrompt, onNodeToggleFreeResize: onToggleFreeResize,
-        onNodeSubtitles: onSubtitles, onNodeTimeline: onTimeline, onNodeVersions: onVersions, onNodeToggleLocked: onToggleLocked, onNodeCopyPrompt: copyImagePrompt,
-        onNodeAdoptToDrama: onAdoptToDrama, onNodeRefreshFromDrama: onRefreshFromDrama,
+        onNodeInfo: onInfo,
+        onNodeDelete: onDelete,
+        onNodeRetry: onRetry,
+        onNodeEditText: onEditText,
+        onNodeDecreaseFont: onDecreaseFont,
+        onNodeIncreaseFont: onIncreaseFont,
+        onNodeToggleDialog: onToggleDialog,
+        onNodeAnnotate: onAnnotate,
+        onNodeGenerateImage: onGenerateImage,
+        onNodeUpload: onUpload,
+        onNodeDownload: onDownload,
+        onNodeSaveAsset: onSaveAsset,
+        onNodeRegionEdit: onRegionEdit,
+        onNodeRemoveBackground: onRemoveBackground,
+        onNodeEmotion: onEmotion,
+        onNodePortraitTexture: onPortraitTexture,
+        onNodeCrop: onCrop,
+        onNodeCreateEditCopy: onCreateEditCopy,
+        onNodeRotateImage: onRotateImage,
+        onNodeSplit: (target) => onSplit(target, { rows: 2, columns: 2 }),
+        onNodeUpscale: onUpscale,
+        onNodeSuperResolve: onSuperResolve,
+        onNodeAngle: onAngle,
+        onNodeViewImage: onViewImage,
+        onNodeExtractVideoFrames: onExtractVideoFrames,
+        onNodeExtractAudioFromVideo: onExtractAudioFromVideo,
+        onNodeSeparateAudio: onSeparateAudio,
+        onNodeUpgradeVideoDraft: onUpgradeVideoDraft,
+        onNodeRemakeVideo: onRemakeVideo,
+        onNodeTrimVideoSegments: onTrimVideoSegments,
+        onNodeEnhanceVideo: onEnhanceVideo,
+        onNodeDepthVideo: onDepthVideo,
+        onNodeReversePrompt: onReversePrompt,
+        onNodeToggleFreeResize: onToggleFreeResize,
+        onNodeDownloadSubtitles: onDownloadSubtitles,
+        onNodeVersions: onVersions,
+        onNodeToggleLocked: onToggleLocked,
+        onNodeCopyPrompt: copyImagePrompt,
+        onNodeAdoptToDrama: onAdoptToDrama,
+        onNodeRefreshFromDrama: onRefreshFromDrama,
     } as Partial<ToolbarHandlers> as ToolbarHandlers;
 
     const nodeHoverCtx: ToolContext = {
@@ -322,7 +384,7 @@ export function CanvasNodeToolbar({
         const placement = resolveNodeToolbarPlacement(tool, nodeHoverCtx);
         return {
             id: tool.id,
-            label: tool.displayLabel ? (typeof tool.displayLabel === "function" ? tool.displayLabel(nodeHoverCtx) : tool.displayLabel) : (typeof tool.label === "function" ? tool.label(nodeHoverCtx) : tool.label),
+            label: tool.displayLabel ? (typeof tool.displayLabel === "function" ? tool.displayLabel(nodeHoverCtx) : tool.displayLabel) : typeof tool.label === "function" ? tool.label(nodeHoverCtx) : tool.label,
             icon: typeof tool.icon === "function" ? tool.icon(nodeHoverCtx) : tool.icon,
             group: placement.group,
             order: placement.order,
@@ -334,27 +396,24 @@ export function CanvasNodeToolbar({
             onClick: () => tool.run(nodeHoverCtx),
         };
     });
-    const allTools: ToolbarTool[] = hasImage && !simpleMode
-        ? [...registryToolbarTools, ...imageTools]
-        : registryToolbarTools;
+    const allTools: ToolbarTool[] = hasImage && !simpleMode ? [...registryToolbarTools, ...imageTools] : registryToolbarTools;
     const compact = layoutLevel >= 1;
     const narrow = layoutLevel >= 2;
     const inGroup = (group: NodeToolbarGroup) => allTools.filter((tool) => tool.group === group).sort(compareToolbarTools);
     const primary = inGroup("primary");
-    const primaryTools = narrow ? primary.filter((tool, index) => index === 0 || tool.id === "rotateClockwise" || tool.id === "rotateCounterclockwise") : primary;
-    // 紧凑档把画面调整、镜头、宫格与设定并入同一个「工具」菜单，按 section 分组，不丢入口。
+    const primaryTools = narrow ? primary.filter((tool, index) => index === 0 || tool.id === "rotateClockwise" || tool.id === "rotateCounterclockwise" || tool.id === "remakeVideo" || tool.id === "trimRegenerate") : primary;
     const adjustTools = compact ? [] : inGroup("adjust");
     const cameraTools = compact ? [] : inGroup("camera");
-    const sheetTools = compact ? [] : inGroup("sheet");
-    const processTools = compact ? [...inGroup("adjust"), ...inGroup("camera"), ...inGroup("sheet"), ...inGroup("process")] : inGroup("process");
+    const showImagePresets = hasImage && !simpleMode;
+    const processTools = compact ? [...inGroup("adjust"), ...inGroup("camera"), ...inGroup("process")] : inGroup("process");
     const workspaceTools = narrow ? [] : inGroup("workspace");
     const utilityTools = narrow ? [] : inGroup("utility");
-    const moreTools = [...(narrow ? [...primary.filter(tool => !primaryTools.includes(tool)), ...inGroup("workspace"), ...inGroup("utility")] : []), ...inGroup("more")];
+    const moreTools = [...(narrow ? [...primary.filter((tool) => !primaryTools.includes(tool)), ...inGroup("workspace"), ...inGroup("utility")] : []), ...inGroup("more")];
     const processMenuLabel = compact ? "工具" : isVideo ? "视频工具" : isImage ? "图片工具" : isAudio ? "音频处理" : "文本调整";
     const handleMenuOpenChange = (menuId: string, open: boolean) => {
-        setOpenMenuId((current) => open ? menuId : current === menuId ? null : current);
-        if (open) onKeep(node.id);
-        else if (!toolbarRef.current?.contains(document.activeElement)) onLeave();
+        setOpenMenuId((current) => (open ? menuId : current === menuId ? null : current));
+        if (open) onKeep?.(node.id);
+        else if (!toolbarRef.current?.contains(document.activeElement)) onLeave?.();
     };
     const dockStyle = canvasDockStyle(theme, theme.node.text);
 
@@ -364,34 +423,51 @@ export function CanvasNodeToolbar({
             data-popover-anchor-container
             className="canvas-node-toolbar absolute z-[var(--z-node-toolbar)] -translate-x-1/2 -translate-y-full"
             style={{ left: 0, top: 0, transform: `translate3d(${anchor.left}px, ${anchor.top}px, 0)`, width: "max-content", maxWidth: containerWidth, color: theme.node.text }}
-            onMouseEnter={() => onKeep(node.id)}
-            onMouseLeave={() => { if (!openMenuId) onLeave(); }}
+            onMouseEnter={() => onKeep?.(node.id)}
+            onMouseLeave={() => {
+                if (!openMenuId) onLeave?.();
+            }}
             onMouseDown={(event) => event.stopPropagation()}
             onPointerDown={(event) => event.stopPropagation()}
             data-canvas-no-zoom
+            data-canvas-node-toolbar
             onKeyDown={(event) => event.stopPropagation()}
-            onFocus={() => onKeep(node.id)}
-            onBlur={(event) => { if (!event.currentTarget.contains(event.relatedTarget) && !openMenuId) onLeave(); }}
+            onFocus={() => onKeep?.(node.id)}
+            onBlur={(event) => {
+                if (!event.currentTarget.contains(event.relatedTarget) && !openMenuId) onLeave?.();
+            }}
         >
-            <div
-                role="toolbar"
-                aria-label="节点快捷工具"
-                className="canvas-node-toolbar-dock flex h-11 max-w-full items-center gap-0.5 overflow-visible rounded-[var(--dock-radius-tight)] border px-2 backdrop-blur-2xl"
-                style={{ ...dockStyle, borderColor: "color-mix(in srgb, currentColor 8%, transparent)" }}
-            >
-                {primaryTools.map((tool) => <NodeDockToolButton key={tool.id} tool={tool} iconOnly={narrow} />)}
+            <div role="toolbar" aria-label="节点快捷工具" className="canvas-node-toolbar-dock flex h-11 max-w-full items-center gap-0.5 overflow-visible rounded-[var(--dock-radius-tight)] border px-2" style={dockStyle}>
+                {primaryTools.map((tool) => (
+                    <NodeDockToolButton key={tool.id} tool={tool} iconOnly={narrow} />
+                ))}
                 {/* 直接编辑类（primary）与生成/调整菜单分组，长工具条更易扫读。 */}
-                {primaryTools.length > 0 && (adjustTools.length || cameraTools.length || sheetTools.length || processTools.length) ? <span aria-hidden className="aceternity-dock-separator mx-1 h-5 w-px shrink-0" /> : null}
-                {adjustTools.length ? <NodeDockMenuButton menuId="adjust" label="画面调整" icon={<Palette className="size-3.5" />} tools={adjustTools} openMenuId={openMenuId} onOpenChange={handleMenuOpenChange} /> : null}
-                {cameraTools.length ? <NodeDockMenuButton menuId="camera" label="镜头" icon={<Camera className="size-3.5" />} tools={cameraTools} openMenuId={openMenuId} onOpenChange={handleMenuOpenChange} /> : null}
-                {sheetTools.length ? <NodeDockMenuButton menuId="sheet" label="宫格与设定" icon={<Grid3x3 className="size-3.5" />} tools={sheetTools} openMenuId={openMenuId} onOpenChange={handleMenuOpenChange} /> : null}
-                {processTools.length ? <NodeDockMenuButton menuId="process" label={processMenuLabel} icon={isVideo ? <Wrench className="size-3.5" /> : <SlidersHorizontal className="size-3.5" />} tools={processTools} openMenuId={openMenuId} onOpenChange={handleMenuOpenChange} split={hasImage && !simpleMode ? { node, onSplit } : undefined} /> : null}
+                {primaryTools.length > 0 && (adjustTools.length || cameraTools.length || showImagePresets || processTools.length) ? <span aria-hidden className="aceternity-dock-separator mx-1 h-5 w-px shrink-0" /> : null}
+                {adjustTools.length ? <NodeDockMenuButton mediaMenu menuId="adjust" label="画面调整" icon={<Palette className="size-3.5" />} tools={adjustTools} openMenuId={openMenuId} onOpenChange={handleMenuOpenChange} /> : null}
+                {cameraTools.length ? <NodeDockMenuButton mediaMenu menuId="camera" label="镜头" icon={<Camera className="size-3.5" />} tools={cameraTools} openMenuId={openMenuId} onOpenChange={handleMenuOpenChange} /> : null}
+                {showImagePresets ? <CanvasNineGridPicker toolbar iconOnly={compact} open={openMenuId === "sheet"} onOpenChange={(open) => handleMenuOpenChange("sheet", open)} onSelect={(id, label, icon) => onNineGrid(node, id, label, icon)} /> : null}
+                {processTools.length ? (
+                    <NodeDockMenuButton
+                        menuId="process"
+                        mediaMenu={isImage || isVideo}
+                        label={processMenuLabel}
+                        icon={isVideo ? <Wrench className="size-3.5" /> : <SlidersHorizontal className="size-3.5" />}
+                        tools={processTools}
+                        openMenuId={openMenuId}
+                        onOpenChange={handleMenuOpenChange}
+                        split={hasImage && !simpleMode ? { node, onSplit } : undefined}
+                    />
+                ) : null}
                 {workspaceTools.length ? <span aria-hidden className="aceternity-dock-separator mx-1 h-5 w-px shrink-0" /> : null}
-                {workspaceTools.map((tool) => <NodeDockToolButton key={tool.id} tool={tool} />)}
+                {workspaceTools.map((tool) => (
+                    <NodeDockToolButton key={tool.id} tool={tool} />
+                ))}
                 {utilityTools.length || moreTools.length ? <span aria-hidden className="aceternity-dock-separator mx-1 h-5 w-px shrink-0" /> : null}
-                {utilityTools.map((tool) => <NodeDockToolButton key={tool.id} tool={tool} iconOnly />)}
+                {utilityTools.map((tool) => (
+                    <NodeDockToolButton key={tool.id} tool={tool} iconOnly />
+                ))}
                 {moreTools.length ? (
-                    <NodeDockMenuButton menuId="more" label="更多" icon={<Ellipsis className="size-3.5" />} tools={moreTools} openMenuId={openMenuId} onOpenChange={handleMenuOpenChange} placement="topRight" iconOnly />
+                    <NodeDockMenuButton mediaMenu={isImage || isVideo} menuId="more" label="更多" icon={<Ellipsis className="size-3.5" />} tools={moreTools} openMenuId={openMenuId} onOpenChange={handleMenuOpenChange} placement="topRight" iconOnly />
                 ) : null}
             </div>
         </div>
@@ -402,17 +478,17 @@ function NodeDockToolButton({ tool, iconOnly = false }: { tool: ToolbarTool; ico
     return (
         // 默认 250px 宽度会把“名称：说明”折成两行，放宽到 360px 让常见说明单行显示。
         <Tooltip title={tool.description ? `${tool.label}：${tool.description}` : tool.label} styles={{ root: { maxWidth: 360 } }}>
-        <button
-            type="button"
-            className={`aceternity-dock-command is-labeled pointer-events-auto inline-flex h-8 shrink-0 items-center justify-center gap-2 rounded-[var(--dock-item-radius)] outline-none ${iconOnly ? "w-8 px-0" : "px-2"} ${tool.active ? "is-active" : ""} ${tool.danger ? "is-danger" : ""}`}
-            aria-label={tool.label}
-            aria-pressed={tool.active}
-            disabled={tool.disabled}
-            onClick={tool.onClick}
-        >
-            <span className="grid size-3.5 shrink-0 place-items-center">{tool.icon}</span>
-            {!iconOnly ? <span className="inline-flex h-4 items-center whitespace-nowrap text-[var(--fs-label)] font-medium leading-none">{tool.label}</span> : null}
-        </button>
+            <button
+                type="button"
+                className={`aceternity-dock-command is-labeled pointer-events-auto inline-flex h-8 shrink-0 items-center justify-center gap-2 rounded-[var(--dock-item-radius)] outline-none ${iconOnly ? "w-8 px-0" : "px-2"} ${tool.active ? "is-active" : ""} ${tool.danger ? "is-danger" : ""}`}
+                aria-label={tool.label}
+                aria-pressed={tool.active}
+                disabled={tool.disabled}
+                onClick={tool.onClick}
+            >
+                <span className="grid size-3.5 shrink-0 place-items-center">{tool.icon}</span>
+                {!iconOnly ? <span className="inline-flex h-4 items-center whitespace-nowrap text-[var(--fs-label)] font-medium leading-none">{tool.label}</span> : null}
+            </button>
         </Tooltip>
     );
 }
@@ -422,17 +498,48 @@ function compareToolbarTools(left: ToolbarTool, right: ToolbarTool) {
     return left.order - right.order;
 }
 
-function NodeDockMenuButton({ menuId, label, icon, tools, openMenuId, onOpenChange, placement = "top", iconOnly = false, split }: { menuId: string; label: string; icon: ReactNode; tools: ToolbarTool[]; openMenuId: string | null; onOpenChange: (menuId: string, open: boolean) => void; placement?: "top" | "topRight"; iconOnly?: boolean; split?: { node: CanvasNodeData; onSplit: (node: CanvasNodeData, params: ImageSplitParams) => void } }) {
+const firstEnabledMenuItem = '[role^="menuitem"]:not([aria-disabled="true"])';
+
+function NodeDockMenuButton({
+    menuId,
+    label,
+    icon,
+    tools,
+    openMenuId,
+    onOpenChange,
+    mediaMenu,
+    placement = "top",
+    iconOnly = false,
+    split,
+}: {
+    menuId: string;
+    label: string;
+    icon: ReactNode;
+    tools: ToolbarTool[];
+    openMenuId: string | null;
+    onOpenChange: (menuId: string, open: boolean) => void;
+    mediaMenu: boolean;
+    placement?: "top" | "topRight";
+    iconOnly?: boolean;
+    split?: { node: CanvasNodeData; onSplit: (node: CanvasNodeData, params: ImageSplitParams) => void };
+}) {
     const open = openMenuId === menuId;
     const triggerRef = useRef<HTMLButtonElement>(null);
     const menuRef = useRef<HTMLDivElement>(null);
+    const keyboardOpen = useRef(false);
+    const [inspectedId, setInspectedId] = useState<string>();
     const [splitPanelOpen, setSplitPanelOpen] = useState(false);
     useEffect(() => {
         if (!open) {
             setSplitPanelOpen(false);
+            setInspectedId(undefined);
             return;
         }
-        const frame = requestAnimationFrame(() => triggerRef.current?.focus());
+        const frame = requestAnimationFrame(() => {
+            if (keyboardOpen.current) menuRef.current?.querySelector<HTMLElement>(firstEnabledMenuItem)?.focus();
+            else triggerRef.current?.focus();
+            keyboardOpen.current = false;
+        });
         return () => cancelAnimationFrame(frame);
     }, [open]);
     useLayoutEffect(() => {
@@ -448,14 +555,15 @@ function NodeDockMenuButton({ menuId, label, icon, tools, openMenuId, onOpenChan
             const height = picker.offsetHeight;
             const gap = 4;
             const inset = 12;
-            const preferredLeft = anchor.right + gap + width <= window.innerWidth - inset
-                ? anchor.right + gap : anchor.left - width - gap;
+            const preferredLeft = anchor.right + gap + width <= window.innerWidth - inset ? anchor.right + gap : anchor.left - width - gap;
             const left = Math.max(inset, Math.min(preferredLeft, window.innerWidth - width - inset));
             const top = Math.max(inset, Math.min(anchor.top, window.innerHeight - height - inset));
             picker.style.left = `${left - anchor.left}px`;
             picker.style.top = `${top - anchor.top}px`;
         };
-        const schedule = () => { if (!frame) frame = requestAnimationFrame(placePicker); };
+        const schedule = () => {
+            if (!frame) frame = requestAnimationFrame(placePicker);
+        };
         const resizeObserver = new ResizeObserver(schedule);
         resizeObserver.observe(menu);
         resizeObserver.observe(picker);
@@ -465,6 +573,7 @@ function NodeDockMenuButton({ menuId, label, icon, tools, openMenuId, onOpenChan
         window.addEventListener("resize", schedule);
         window.addEventListener("scroll", schedule, true);
         placePicker();
+        picker.querySelector("button")?.focus({ preventScroll: true });
         return () => {
             if (frame) cancelAnimationFrame(frame);
             resizeObserver.disconnect();
@@ -473,79 +582,80 @@ function NodeDockMenuButton({ menuId, label, icon, tools, openMenuId, onOpenChan
             window.removeEventListener("scroll", schedule, true);
         };
     }, [open, splitPanelOpen]);
-    const keepSplitMenuOpenRef = useRef(false);
-    const splitEntry = split ? tools.find((tool) => tool.id === "split") : undefined;
+    const inspected = tools.find((tool) => tool.id === inspectedId) ?? tools.find((tool) => !tool.disabled) ?? tools[0];
     const sections = new Map<string, ToolbarTool[]>();
     for (const tool of tools) {
         const section = tool.danger ? "危险操作" : tool.section || "常用操作";
-        sections.set(section, [...(sections.get(section) || []), tool]);
+        const group = sections.get(section);
+        if (group) group.push(tool);
+        else sections.set(section, [tool]);
     }
-    const items: MenuProps["items"] = [...sections].sort(([left], [right]) => Number(left === "危险操作") - Number(right === "危险操作")).map(([section, entries]) => ({
-        type: "group", key: section, label: section,
-        children: entries.map((tool) => {
-            const isSplit = Boolean(splitEntry && split && tool.id === "split");
-            return {
-                key: tool.id,
-                icon: tool.icon,
-                className: isSplit ? `canvas-grid-split-menu-item${splitPanelOpen ? " is-open" : ""}` : undefined,
-                label: (
-                    <div
-                        className={`canvas-node-toolbar-menu-label${isSplit ? " canvas-grid-split-menu-label" : ""}`}
-                        title={tool.description ? `${tool.label}：${tool.description}` : tool.label}
-                        onMouseDown={isSplit ? () => { keepSplitMenuOpenRef.current = true; } : undefined}
-                    >
-                        <div>
-                            <span className="canvas-node-toolbar-menu-name">{tool.label}{tool.active ? <Check className="size-3.5 shrink-0" /> : null}</span>
+    const spreadGroup = sections.size === 1 && tools.length > 1;
+    const columns = spreadGroup || sections.size === 4 ? 2 : Math.min(sections.size, 3);
+    const items: MenuProps["items"] = [...sections]
+        .sort(([left], [right]) => Number(left === "危险操作") - Number(right === "危险操作"))
+        .map(([section, entries]) => ({
+            type: "group",
+            key: section,
+            label: section,
+            children: entries.map((tool) => {
+                const isSplit = Boolean(split && tool.id === "split");
+                const inspect = mediaMenu ? () => setInspectedId(tool.id) : undefined;
+                return {
+                    key: tool.id,
+                    icon: mediaMenu ? undefined : tool.icon,
+                    role: tool.active === undefined ? "menuitem" : "menuitemcheckbox",
+                    "aria-checked": tool.active,
+                    "aria-description": tool.description,
+                    "aria-haspopup": isSplit ? "dialog" : undefined,
+                    "aria-expanded": isSplit ? splitPanelOpen : undefined,
+                    onPointerEnter: inspect,
+                    onFocus: inspect,
+                    label: mediaMenu ? (
+                        <CanvasToolMenuOption icon={tool.icon} label={tool.label} checked={tool.active} endIcon={isSplit ? <ChevronRight aria-hidden className="canvas-grid-split-chevron" /> : undefined} />
+                    ) : (
+                        <div className="canvas-node-toolbar-menu-label" title={tool.description ? `${tool.label}：${tool.description}` : tool.label}>
+                            <span className="canvas-node-toolbar-menu-name">
+                                {tool.label}
+                                {tool.active ? <Check className="size-3.5 shrink-0" /> : null}
+                            </span>
                             {tool.description ? <div className="canvas-node-toolbar-menu-description">{tool.description}</div> : null}
                         </div>
-                        {isSplit ? <ChevronRight className="canvas-grid-split-chevron" strokeWidth={2} /> : null}
-                    </div>
-                ),
-                disabled: tool.disabled,
-                danger: tool.danger,
-                onClick: (info) => {
-                    if (isSplit) {
-                        info.domEvent.preventDefault();
-                        info.domEvent.stopPropagation();
-                        keepSplitMenuOpenRef.current = true;
-                        setSplitPanelOpen((current) => !current);
-                        return;
-                    }
-                    onOpenChange(menuId, false);
-                    tool.onClick();
-                },
-            };
-        }),
-    }));
+                    ),
+                    disabled: tool.disabled,
+                    danger: tool.danger,
+                    onClick: (info) => {
+                        if (isSplit) {
+                            info.domEvent.preventDefault();
+                            info.domEvent.stopPropagation();
+                            setSplitPanelOpen((current) => !current);
+                            return;
+                        }
+                        onOpenChange(menuId, false);
+                        tool.onClick();
+                    },
+                };
+            }),
+        }));
     return (
         <Dropdown
             open={open}
-            onAnchorMove={() => {
-                keepSplitMenuOpenRef.current = false;
-                setSplitPanelOpen(false);
-                onOpenChange(menuId, false);
-            }}
             trigger={["click"]}
             placement={placement}
-            autoAdjustOverflow
-            // rc-trigger preserves the placement offset while shifting. Use measured
-            // padding for the gap so either flipped placement stays inside the viewport.
-            align={{ offset: [0, 0], overflow: { adjustX: true, adjustY: true, shiftX: true, shiftY: true } }}
+            // 二级菜单固定在节点上方的工具条处向上展开，允许超出屏幕；
+            // 不做视口翻转/移位，否则菜单会被推回视口内遮盖节点。
+            autoAdjustOverflow={false}
+            align={{ offset: [0, 0], overflow: { adjustX: false, adjustY: false, shiftX: false, shiftY: false } }}
             styles={{ root: { paddingBlock: 12 } }}
-            onOpenChange={(nextOpen) => {
-                if (!nextOpen && (keepSplitMenuOpenRef.current || document.querySelector(".canvas-node-toolbar-menu-split:hover, .canvas-grid-split-picker:hover"))) {
-                    keepSplitMenuOpenRef.current = false;
-                    return;
-                }
-                onOpenChange(menuId, nextOpen);
-                if (!nextOpen) setSplitPanelOpen(false);
+            onOpenChange={(nextOpen, info) => {
+                if (info.source === "trigger") onOpenChange(menuId, nextOpen);
             }}
-            menu={{ items }}
+            menu={{ items, "aria-label": label }}
             autoFocus
             popupRender={(menu) => (
                 <div
                     ref={menuRef}
-                    className={`canvas-node-toolbar-menu canvas-node-toolbar-menu-actions${splitEntry && split ? " canvas-node-toolbar-menu-split" : ""}`}
+                    className={`canvas-node-toolbar-menu${mediaMenu ? "" : " canvas-node-toolbar-menu-actions"}${split ? " canvas-node-toolbar-menu-split" : ""}`}
                     data-canvas-no-zoom
                     data-canvas-wheel-scroll
                     onPointerDown={(event) => event.stopPropagation()}
@@ -555,15 +665,24 @@ function NodeDockMenuButton({ menuId, label, icon, tools, openMenuId, onOpenChan
                         if (event.key === "Escape") {
                             event.preventDefault();
                             event.stopPropagation();
+                            if (splitPanelOpen) {
+                                setSplitPanelOpen(false);
+                                menuRef.current?.querySelector<HTMLElement>('[aria-haspopup="dialog"]')?.focus({ preventScroll: true });
+                                return;
+                            }
                             triggerRef.current?.focus();
                             onOpenChange(menuId, false);
                         }
                     }}
                     onKeyDown={(event) => event.stopPropagation()}
                 >
-                    <div className="canvas-node-toolbar-menu-stack">
-                        {menu}
-                    </div>
+                    {mediaMenu ? (
+                        <CanvasToolMenuSurface columns={columns} spreadGroup={spreadGroup} description={inspected.description ?? inspected.label}>
+                            {menu}
+                        </CanvasToolMenuSurface>
+                    ) : (
+                        <div className="canvas-node-toolbar-menu-stack">{menu}</div>
+                    )}
                     {splitPanelOpen && split ? (
                         <CanvasGridSplitPicker
                             onPick={(params) => {
@@ -585,9 +704,13 @@ function NodeDockMenuButton({ menuId, label, icon, tools, openMenuId, onOpenChan
                 aria-haspopup="menu"
                 title={label}
                 onKeyDown={(event) => {
-                    if (event.key === "ArrowDown" && open) {
+                    if (event.key === "ArrowDown") {
                         event.preventDefault();
-                        document.querySelector<HTMLElement>(".ant-dropdown:not(.ant-dropdown-hidden) .canvas-node-toolbar-menu [role='menuitem']:not([aria-disabled='true'])")?.focus();
+                        if (open) menuRef.current?.querySelector<HTMLElement>(firstEnabledMenuItem)?.focus();
+                        else {
+                            keyboardOpen.current = true;
+                            onOpenChange(menuId, true);
+                        }
                     }
                     if (event.key === "Escape" && open) {
                         event.preventDefault();
@@ -597,13 +720,32 @@ function NodeDockMenuButton({ menuId, label, icon, tools, openMenuId, onOpenChan
                 }}
             >
                 <span className="grid size-3.5 shrink-0 place-items-center">{icon}</span>
-                {!iconOnly ? <><span className="ml-0.5 inline-flex h-4 items-center whitespace-nowrap text-[var(--fs-label)] font-medium leading-none">{label}</span><ChevronDown className="canvas-node-toolbar-chevron size-3 shrink-0" aria-hidden /></> : null}
+                {!iconOnly ? (
+                    <>
+                        <span className="ml-0.5 inline-flex h-4 items-center whitespace-nowrap text-[var(--fs-label)] font-medium leading-none">{label}</span>
+                        <ChevronDown className="canvas-node-toolbar-chevron size-3 shrink-0" aria-hidden />
+                    </>
+                ) : null}
             </button>
         </Dropdown>
     );
 }
 
-export function CanvasNodeInfoModal({ node, open, onClose, onMetadataChange, readOnly = false, onUnauthorized }: { node: CanvasNodeData | null; open: boolean; onClose: () => void; onMetadataChange?: (nodeId: string, metadata: Partial<CanvasNodeMetadata>) => void; readOnly?: boolean; onUnauthorized?: () => void }) {
+export function CanvasNodeInfoModal({
+    node,
+    open,
+    onClose,
+    onMetadataChange,
+    readOnly = false,
+    onUnauthorized,
+}: {
+    node: CanvasNodeData | null;
+    open: boolean;
+    onClose: () => void;
+    onMetadataChange?: (nodeId: string, metadata: Partial<CanvasNodeMetadata>) => void;
+    readOnly?: boolean;
+    onUnauthorized?: () => void;
+}) {
     const theme = canvasThemes[useActiveTheme()];
     const config = useEffectiveConfig();
     const [assetTags, setAssetTags] = useState<string[]>([]);
@@ -611,7 +753,24 @@ export function CanvasNodeInfoModal({ node, open, onClose, onMetadataChange, rea
     const [assetCategory, setAssetCategory] = useState<CanvasAssetCategory>("other");
     const imageBytes = node?.type === CanvasNodeType.Image && node.metadata?.content ? getDataUrlByteSize(node.metadata.content) : 0;
     const batchCount = node?.type === CanvasNodeType.Image ? node.metadata?.batchChildIds?.length || 0 : 0;
-    const nodeTypeLabel = node?.type === CanvasNodeType.Text ? "文本" : node?.type === CanvasNodeType.Script ? "分镜脚本" : node?.type === CanvasNodeType.Skill ? "技能" : node?.type === CanvasNodeType.Image ? "图片" : node?.type === CanvasNodeType.Video ? "视频" : node?.type === CanvasNodeType.Audio ? "音频" : node?.type === CanvasNodeType.Drawing ? "绘图" : node?.type === CanvasNodeType.Frame ? "背板" : "生成配置";
+    const nodeTypeLabel =
+        node?.type === CanvasNodeType.Text
+            ? "文本"
+            : node?.type === CanvasNodeType.Script
+              ? "分镜脚本"
+              : node?.type === CanvasNodeType.Skill
+                ? "技能"
+                : node?.type === CanvasNodeType.Image
+                  ? "图片"
+                  : node?.type === CanvasNodeType.Video
+                    ? "视频"
+                    : node?.type === CanvasNodeType.Audio
+                      ? "音频"
+                      : node?.type === CanvasNodeType.Drawing
+                        ? "绘图"
+                        : node?.type === CanvasNodeType.Frame
+                          ? "背板"
+                          : "生成配置";
     useEffect(() => {
         setAssetTags(node?.metadata?.assetTags || []);
         setAssetTagInput("");
@@ -655,111 +814,115 @@ export function CanvasNodeInfoModal({ node, open, onClose, onMetadataChange, rea
     );
 
     return (
-        <Modal
-            className="workspace-modal canvas-node-info-modal"
-            title={title}
-            open={open && Boolean(node)}
-            centered
-            footer={null}
-            onCancel={onClose}
-            width="min(920px, calc(100vw - 32px))"
-            styles={{ body: { paddingTop: 4 } }}
-        >
+        <Modal className="workspace-modal canvas-node-info-modal" title={title} open={open && Boolean(node)} centered footer={null} onCancel={onClose} width="min(920px, calc(100vw - 32px))" styles={{ body: { paddingTop: 4 } }}>
             {node ? (
                 <div className="canvas-node-inspector" style={{ color: theme.node.text }}>
-                        <div className="thin-scrollbar canvas-node-inspector-scroll">
+                    <div className="thin-scrollbar canvas-node-inspector-scroll">
+                        <section className="canvas-node-inspector-section">
+                            <div className="canvas-node-inspector-section-heading">
+                                <span>基础信息</span>
+                                <em>{node.metadata?.status || "idle"}</em>
+                            </div>
+                            <div className="canvas-node-inspector-facts">
+                                <InfoRow label="类型" value={nodeTypeLabel} />
+                                <InfoRow label="尺寸" value={`${Math.round(node.width)} x ${Math.round(node.height)}`} />
+                                <InfoRow label="位置" value={`${Math.round(node.position.x)}, ${Math.round(node.position.y)}`} />
+                                {batchCount > 1 ? <InfoRow label="图片组" value={`${batchCount} 张`} /> : null}
+                                {imageBytes ? <InfoRow label="图片大小" value={formatBytes(imageBytes)} /> : null}
+                            </div>
+                        </section>
+
+                        {node.type === CanvasNodeType.Image ? (
                             <section className="canvas-node-inspector-section">
-                                <div className="canvas-node-inspector-section-heading"><span>基础信息</span><em>{node.metadata?.status || "idle"}</em></div>
+                                <div className="canvas-node-inspector-section-heading">
+                                    <span>项目资产分类</span>
+                                </div>
+                                <div className="canvas-node-inspector-options">
+                                    {assetCategoryOptions.map((option) => {
+                                        const active = assetCategory === option.value;
+                                        return (
+                                            <button key={option.value} type="button" disabled={readOnly} aria-pressed={active} onClick={() => saveAssetCategory(option.value)} className={active ? "is-active" : ""}>
+                                                {option.label}
+                                            </button>
+                                        );
+                                    })}
+                                </div>
+                                <p className="canvas-node-inspector-help">生成后会按此分类进入项目资产；角色、场景和画风工作流会自动预填。</p>
+                            </section>
+                        ) : null}
+
+                        {nodeGenerationPrompt(node) ? (
+                            <section className="canvas-node-inspector-section">
+                                <div className="canvas-node-inspector-section-heading">
+                                    <span>提示词</span>
+                                </div>
+                                <div className="canvas-node-inspector-copy canvas-node-inspector-prompt">{nodeGenerationPrompt(node)}</div>
+                            </section>
+                        ) : null}
+
+                        {nodeGenerationRows(node, producedModelLabel(config, node.metadata?.producedModel)).length ? (
+                            <section className="canvas-node-inspector-section">
+                                <div className="canvas-node-inspector-section-heading">
+                                    <span>生成信息</span>
+                                </div>
                                 <div className="canvas-node-inspector-facts">
-                                    <InfoRow label="类型" value={nodeTypeLabel} />
-                                    <InfoRow label="尺寸" value={`${Math.round(node.width)} x ${Math.round(node.height)}`} />
-                                    <InfoRow label="位置" value={`${Math.round(node.position.x)}, ${Math.round(node.position.y)}`} />
-                                    {batchCount > 1 ? <InfoRow label="图片组" value={`${batchCount} 张`} /> : null}
-                                    {imageBytes ? <InfoRow label="图片大小" value={formatBytes(imageBytes)} /> : null}
+                                    {nodeGenerationRows(node, producedModelLabel(config, node.metadata?.producedModel)).map((item) => (
+                                        <InfoRow key={item.label} label={item.label} value={item.value} />
+                                    ))}
                                 </div>
                             </section>
+                        ) : null}
 
-                            {node.type === CanvasNodeType.Image ? (
-                                <section className="canvas-node-inspector-section">
-                                    <div className="canvas-node-inspector-section-heading"><span>项目资产分类</span></div>
-                                    <div className="canvas-node-inspector-options">
-                                        {assetCategoryOptions.map((option) => {
-                                            const active = assetCategory === option.value;
-                                            return <button key={option.value} type="button" disabled={readOnly} aria-pressed={active} onClick={() => saveAssetCategory(option.value)} className={active ? "is-active" : ""}>{option.label}</button>;
-                                        })}
+                        {node.type === CanvasNodeType.Skill && node.metadata?.skillSnapshot ? (
+                            <section className="canvas-node-inspector-section">
+                                <div className="canvas-node-inspector-section-heading">
+                                    <span>技能模板</span>
+                                </div>
+                                <div className="canvas-node-inspector-copy">{node.metadata.skillSnapshot.template}</div>
+                                {node.metadata.skillSnapshot.outputContract ? (
+                                    <>
+                                        <div className="canvas-node-inspector-subheading">输出约束</div>
+                                        <div className="canvas-node-inspector-copy">{node.metadata.skillSnapshot.outputContract}</div>
+                                    </>
+                                ) : null}
+                            </section>
+                        ) : null}
+
+                        {node.type === CanvasNodeType.Image ? (
+                            <section className="canvas-node-inspector-section">
+                                <div className="canvas-node-inspector-section-heading">
+                                    <div>
+                                        <span>资产标签</span>
+                                        <p>一条标签描述一个角色、环境、道具或镜头用途。</p>
                                     </div>
-                                    <p className="canvas-node-inspector-help">生成后会按此分类进入项目资产；角色、场景和画风工作流会自动预填。</p>
-                                </section>
-                            ) : null}
-
-                            {nodeGenerationPrompt(node) ? (
-                                <section className="canvas-node-inspector-section">
-                                    <div className="canvas-node-inspector-section-heading"><span>提示词</span></div>
-                                    <div className="canvas-node-inspector-copy canvas-node-inspector-prompt">{nodeGenerationPrompt(node)}</div>
-                                </section>
-                            ) : null}
-
-                            {nodeGenerationRows(node, producedModelLabel(config, node.metadata?.producedModel)).length ? (
-                                <section className="canvas-node-inspector-section">
-                                    <div className="canvas-node-inspector-section-heading"><span>生成信息</span></div>
-                                    <div className="canvas-node-inspector-facts">
-                                        {nodeGenerationRows(node, producedModelLabel(config, node.metadata?.producedModel)).map((item) => <InfoRow key={item.label} label={item.label} value={item.value} />)}
+                                    <em>{assetTags.length} 条</em>
+                                </div>
+                                {readOnly ? (
+                                    <div className="canvas-node-inspector-notice">分享画布为只读，标签无法编辑。</div>
+                                ) : (
+                                    <div className="canvas-node-inspector-tag-editor">
+                                        <Input value={assetTagInput} placeholder="例如：角色: 张三" onChange={(event) => setAssetTagInput(event.target.value)} onPressEnter={addAssetTag} />
+                                        <Button type="primary" icon={<Plus className="size-4" />} disabled={!assetTagInput.trim()} onClick={addAssetTag}>
+                                            加入
+                                        </Button>
                                     </div>
-                                </section>
-                            ) : null}
-
-                            {node.type === CanvasNodeType.Skill && node.metadata?.skillSnapshot ? (
-                                <section className="canvas-node-inspector-section">
-                                    <div className="canvas-node-inspector-section-heading"><span>技能模板</span></div>
-                                    <div className="canvas-node-inspector-copy">{node.metadata.skillSnapshot.template}</div>
-                                    {node.metadata.skillSnapshot.outputContract ? <><div className="canvas-node-inspector-subheading">输出约束</div><div className="canvas-node-inspector-copy">{node.metadata.skillSnapshot.outputContract}</div></> : null}
-                                </section>
-                            ) : null}
-
-                            {node.type === CanvasNodeType.Image ? (
-                                <section className="canvas-node-inspector-section">
-                                    <div className="canvas-node-inspector-section-heading">
-                                        <div>
-                                            <span>资产标签</span>
-                                            <p>一条标签描述一个角色、环境、道具或镜头用途。</p>
-                                        </div>
-                                        <em>{assetTags.length} 条</em>
-                                    </div>
-                                    {readOnly ? (
-                                        <div className="canvas-node-inspector-notice">分享画布为只读，标签无法编辑。</div>
+                                )}
+                                <div className="canvas-node-inspector-tags">
+                                    {assetTags.length ? (
+                                        assetTags.map((tag) => (
+                                            <Tag key={tag} closable={!readOnly} onClose={() => (readOnly ? onUnauthorized?.() : removeAssetTag(tag))} className="!m-0 !rounded-lg !px-2 !py-1 !text-sm">
+                                                {tag}
+                                            </Tag>
+                                        ))
                                     ) : (
-                                        <div className="canvas-node-inspector-tag-editor">
-                                            <Input
-                                                value={assetTagInput}
-                                                placeholder="例如：角色: 张三"
-                                                onChange={(event) => setAssetTagInput(event.target.value)}
-                                                onPressEnter={addAssetTag}
-                                            />
-                                            <Button type="primary" icon={<Plus className="size-4" />} disabled={!assetTagInput.trim()} onClick={addAssetTag}>
-                                                加入
-                                            </Button>
-                                        </div>
+                                        <span className="canvas-node-inspector-empty-label">{readOnly ? "暂无标签" : "还没有标签，输入后点击“加入”或按 Enter。"}</span>
                                     )}
-                                    <div className="canvas-node-inspector-tags">
-                                        {assetTags.length ? (
-                                            assetTags.map((tag) => (
-                                                <Tag key={tag} closable={!readOnly} onClose={() => (readOnly ? onUnauthorized?.() : removeAssetTag(tag))} className="!m-0 !rounded-lg !px-2 !py-1 !text-sm">
-                                                    {tag}
-                                                </Tag>
-                                            ))
-                                        ) : (
-                                            <span className="canvas-node-inspector-empty-label">{readOnly ? "暂无标签" : "还没有标签，输入后点击“加入”或按 Enter。"}</span>
-                                        )}
-                                    </div>
-                                </section>
-                            ) : null}
+                                </div>
+                            </section>
+                        ) : null}
 
-                            {node.metadata?.errorDetails ? (
-                                <section className="canvas-node-inspector-error">
-                                    {generationErrorMessage(node.metadata.errorDetails)}
-                                </section>
-                            ) : null}
-                        </div>
+                        {node.metadata?.errorDetails ? <section className="canvas-node-inspector-error">{generationErrorMessage(node.metadata.errorDetails)}</section> : null}
+                    </div>
                 </div>
             ) : null}
         </Modal>
@@ -803,7 +966,10 @@ function nodeGenerationRows(node: CanvasNodeData, producedModelText: string) {
     add("生成声音", metadata.generateAudio === undefined ? undefined : metadata.generateAudio === "true" ? "开启" : "关闭");
     add("水印", metadata.watermark === undefined ? undefined : metadata.watermark === "true" ? "开启" : "关闭");
     if (metadata.references?.length) {
-        const referenceNames = metadata.references.slice(0, 3).map((reference) => reference.split("/").pop() || reference).join("、");
+        const referenceNames = metadata.references
+            .slice(0, 3)
+            .map((reference) => reference.split("/").pop() || reference)
+            .join("、");
         add("引用素材", `${metadata.references.length} 个${referenceNames ? `（${referenceNames}${metadata.references.length > 3 ? "…" : ""}）` : ""}`);
     }
     addTime("创建时间", metadata.taskCreatedAt);

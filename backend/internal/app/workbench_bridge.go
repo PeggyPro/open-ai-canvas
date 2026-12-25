@@ -21,6 +21,7 @@ type WorkbenchTaskPage struct {
 	Page     int           `json:"page"`
 	PageSize int           `json:"pageSize"`
 }
+
 type (
 	WorkbenchToolInput   = workbench.ToolInput
 	WorkbenchPresetInput = workbench.PresetInput
@@ -114,19 +115,11 @@ func (s *Service) SetWorkbenchPresetEnabled(actor *model.User, id string, enable
 }
 
 func (s *Service) CreateWorkbenchTask(userID string, req WorkbenchTaskInput, traceID, requestID string) (*model.Task, error) {
-	if req.Kind == WorkbenchKindImage {
-		if err := s.RequireFeature(FeatureImageWorkbench); err != nil {
-			return nil, err
-		}
-	} else if req.Kind == WorkbenchKindVideo {
-		if err := s.RequireFeature(FeatureVideoWorkbench); err != nil {
-			return nil, err
-		}
-	} else if req.Kind == WorkbenchKindAudio {
-		if err := s.RequireFeature(FeatureAudioWorkbench); err != nil {
-			return nil, err
-		}
-	} else {
+	projectID := strings.TrimSpace(req.EcommerceProjectID)
+	if err := s.requireTaskGenerationFeatures(userID, "", "canvas_"+req.Kind, "", req.Kind, map[string]any{"metadata": map[string]any{"ecommerceProjectId": projectID}}); err != nil {
+		return nil, err
+	}
+	if req.Kind != WorkbenchKindImage && req.Kind != WorkbenchKindVideo && req.Kind != WorkbenchKindAudio {
 		return nil, BadAuthRequest("工作台类型无效")
 	}
 	resolved, err := s.workbenchDomain().ResolveTask(userID, req)
@@ -138,56 +131,36 @@ func (s *Service) CreateWorkbenchTask(userID string, req WorkbenchTaskInput, tra
 		return nil, err
 	}
 	resolved.Input["config"] = providerConfig
+	if projectID != "" {
+		resolved.Input["metadata"].(map[string]any)["ecommerceProjectId"] = projectID
+	}
 	modelName, ok := providerConfig["model"].(string)
 	if !ok || strings.TrimSpace(modelName) == "" {
 		return nil, BadAuthRequest("所选系统模型不可用")
 	}
 	resolved.Model = modelName
-	return s.CreateTask(userID, CreateTaskRequest{Type: resolved.TaskType, Operation: resolved.Operation, Prompt: resolved.Prompt, Model: resolved.Model, LogicalModelID: resolved.LogicalModelID, Input: resolved.Input, TraceID: traceID, RequestID: requestID, workbenchKind: req.Kind})
+	return s.CreateTask(userID, CreateTaskRequest{ProjectID: projectID, Type: resolved.TaskType, Operation: resolved.Operation, Prompt: resolved.Prompt, Model: resolved.Model, LogicalModelID: resolved.LogicalModelID, Input: resolved.Input, TraceID: traceID, RequestID: requestID, workbenchKind: req.Kind})
 }
 
 func (s *Service) WorkbenchTasks(userID, kind string, activeOnly bool, limit int) ([]TaskSummary, error) {
-	if kind == WorkbenchKindImage {
-		if err := s.RequireFeature(FeatureImageWorkbench); err != nil {
-			return nil, err
-		}
-	} else if kind == WorkbenchKindVideo {
-		if err := s.RequireFeature(FeatureVideoWorkbench); err != nil {
-			return nil, err
-		}
-	} else if kind == WorkbenchKindAudio {
+	if kind == WorkbenchKindAudio {
 		if err := s.RequireFeature(FeatureAudioWorkbench); err != nil {
 			return nil, err
 		}
-	} else {
+	} else if kind != WorkbenchKindImage && kind != WorkbenchKindVideo {
 		return nil, BadAuthRequest("工作台类型无效")
 	}
 	return s.TasksWithOptions(userID, TaskListOptions{Limit: limit, ActiveOnly: activeOnly, WorkbenchKind: kind})
 }
 
 func (s *Service) WorkbenchTasksPage(userID, kind string, page, pageSize int) (*WorkbenchTaskPage, error) {
-	if kind == WorkbenchKindImage {
-		if err := s.RequireFeature(FeatureImageWorkbench); err != nil {
-			return nil, err
-		}
-	} else if kind == WorkbenchKindVideo {
-		if err := s.RequireFeature(FeatureVideoWorkbench); err != nil {
-			return nil, err
-		}
-	} else if kind == WorkbenchKindAudio {
-		if err := s.RequireFeature(FeatureAudioWorkbench); err != nil {
-			return nil, err
-		}
-	} else {
-		return nil, BadAuthRequest("工作台类型无效")
-	}
 	if page < 1 {
 		page = 1
 	}
 	if pageSize < 1 || pageSize > 100 {
 		pageSize = 50
 	}
-	active, err := s.TasksWithOptions(userID, TaskListOptions{Limit: 100, ActiveOnly: true, WorkbenchKind: kind})
+	active, err := s.WorkbenchTasks(userID, kind, true, 100)
 	if err != nil {
 		return nil, err
 	}
@@ -207,6 +180,7 @@ func (s *Service) WorkbenchTasksPage(userID, kind string, page, pageSize int) (*
 	}
 	return &WorkbenchTaskPage{Active: active, Items: items, Total: total, Page: page, PageSize: pageSize}, nil
 }
+
 func (s *Service) resolveWorkbenchProviderConfig(userID, kind, operation, modelName, logicalModelID, channelID string, parameters map[string]any, input map[string]any) (map[string]any, error) {
 	config := map[string]any{"mode": kind}
 	if kind == WorkbenchKindImage {

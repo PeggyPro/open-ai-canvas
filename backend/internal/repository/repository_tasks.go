@@ -8,6 +8,7 @@ package repository
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"time"
 
@@ -22,6 +23,13 @@ func (r *Repository) Task(id string) (*model.Task, error) {
 		return nil, err
 	}
 	return &task, nil
+}
+
+// TaskStatus 避免等待循环反复读取大输入、文本草稿和结果正文。
+func (r *Repository) TaskStatus(id string) (model.TaskStatus, error) {
+	var task model.Task
+	err := r.db.Select("status").First(&task, "id = ?", id).Error
+	return task.Status, err
 }
 
 func (r *Repository) TaskForUser(userID string, id string) (*model.Task, error) {
@@ -64,29 +72,26 @@ func audioTaskHasDefinitePreSubmitFailure(task model.Task) bool {
 	}
 }
 
-// DeleteTerminalTask removes a task's history after it has reached a terminal state.
-// The conditional task delete is performed first in the same transaction as the
-// cleanup. This makes a late worker write lose the race instead of recreating or
-// modifying a task that the user already removed.
+// DeleteTerminalTask 只删除个人终态历史。与重试、对账一致，先锁任务再处理订单。
 func (r *Repository) DeleteTerminalTask(userID string, taskID string) error {
 	userID = strings.TrimSpace(userID)
 	taskID = strings.TrimSpace(taskID)
-	if userID == "" || taskID == "" {
+	if _, team := model.TeamIDFromContentKey(userID); team || userID == "" || taskID == "" {
 		return gorm.ErrRecordNotFound
 	}
 
 	return r.Transaction(func(repo *Repository) error {
 		tx := repo.db
 		var task model.Task
-		if err := tx.Select("id", "status", "type", "workbench_kind", "input_json", "billing_order_id", "provider_request_id", "execution_diagnostic_json").First(&task, "id = ? AND user_id = ?", taskID, userID).Error; err != nil {
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Select("id", "status", "type", "workbench_kind", "input_json", "billing_order_id", "provider_request_id", "execution_diagnostic_json").First(&task, "id = ? AND user_id = ?", taskID, userID).Error; err != nil {
 			return err
 		}
-		if task.Status == model.TaskStatusQueued || task.Status == model.TaskStatusRunning {
+		switch task.Status {
+		case model.TaskStatusSucceeded, model.TaskStatusFailed, model.TaskStatusCancelled:
+		default:
 			return ErrTaskStateConflict
 		}
-		isAudioTask := strings.EqualFold(strings.TrimSpace(task.WorkbenchKind), model.WorkbenchKindAudio) ||
-			strings.Contains(strings.ToLower(task.Type), "audio") ||
-			audioTaskInputJSON(task.InputJSON)
+		isAudioTask := audioTaskForBilling(task)
 
 		// A terminal audio task can still retain a reservation when a pre-request
 		// cleanup failed. Release only that definitely-unstarted state before
@@ -94,7 +99,7 @@ func (r *Repository) DeleteTerminalTask(userID string, taskID string) error {
 		// automatic credit return.
 		if isAudioTask && audioTaskHasDefinitePreSubmitFailure(task) {
 			var reservedOrder model.BillingOrder
-			orderQuery := tx.Where("user_id = ? AND status = ?", userID, model.BillingStatusReserved)
+			orderQuery := tx.Where("user_id = ? AND status = ? AND COALESCE(provider_request_id, '') = ''", userID, model.BillingStatusReserved)
 			var orderErr error
 			if strings.TrimSpace(task.BillingOrderID) != "" {
 				// Keep an inconsistent or stale task pointer from releasing another
@@ -105,7 +110,7 @@ func (r *Repository) DeleteTerminalTask(userID string, taskID string) error {
 				orderErr = orderQuery.Where("task_id = ?", taskID).First(&reservedOrder).Error
 			}
 			if orderErr == nil {
-				if err := releaseBillingReservationTx(tx, reservedOrder.ID, "终态音频任务删除前释放未开始的预留", []model.BillingStatus{model.BillingStatusReserved}); err != nil {
+				if err := releaseBillingReservationTx(tx, reservedOrder.ID, "终态音频任务删除前释放未开始的预留", false); err != nil {
 					return err
 				}
 			} else if !errors.Is(orderErr, gorm.ErrRecordNotFound) {
@@ -113,10 +118,7 @@ func (r *Repository) DeleteTerminalTask(userID string, taskID string) error {
 			}
 		}
 
-		deleted := tx.Where(
-			"id = ? AND user_id = ? AND status NOT IN ?",
-			taskID, userID, []model.TaskStatus{model.TaskStatusQueued, model.TaskStatusRunning},
-		).Delete(&model.Task{})
+		deleted := tx.Where("id = ? AND user_id = ? AND status = ?", taskID, userID, task.Status).Delete(&model.Task{})
 		if deleted.Error != nil {
 			return deleted.Error
 		}
@@ -150,6 +152,7 @@ func (r *Repository) DeleteTerminalTask(userID string, taskID string) error {
 			{model: &model.Result{}, query: "user_id = ? AND task_id = ?", args: []any{userID, taskID}},
 			{model: &model.ApiCallLog{}, query: "user_id = ? AND task_id = ?", args: []any{userID, taskID}},
 			{model: &model.RouteAttempt{}, query: "task_id = ?", args: []any{taskID}},
+			{model: &model.TaskResourceReference{}, query: "task_id = ?", args: []any{taskID}},
 		} {
 			if err := tx.Where(item.query, item.args...).Delete(item.model).Error; err != nil {
 				return err
@@ -166,7 +169,6 @@ func (r *Repository) DeleteTerminalTask(userID string, taskID string) error {
 		}{
 			{model: &model.AssetRepresentation{}, query: "task_id = ?", args: []any{taskID}},
 			{model: &model.ShotArtifact{}, query: "task_id = ?", args: []any{taskID}},
-			{model: &model.CreationSubmission{}, query: "user_id = ? AND task_id = ?", args: []any{userID, taskID}},
 			{model: &model.DramaTake{}, query: "task_id = ?", args: []any{taskID}},
 			{model: &model.DramaJob{}, query: "task_id = ?", args: []any{taskID}},
 			{model: &model.AgentMemoryProposal{}, query: "user_id = ? AND task_id = ?", args: []any{userID, taskID}},
@@ -176,6 +178,11 @@ func (r *Repository) DeleteTerminalTask(userID string, taskID string) error {
 			if err := tx.Model(item.model).Where(item.query, item.args...).Update("task_id", nil).Error; err != nil {
 				return err
 			}
+		}
+		// 解绑已执行的创作提交时必须同时撤销授权，否则同一审批可再次发起任务。
+		if err := tx.Model(&model.CreationSubmission{}).Where("user_id = ? AND task_id = ?", userID, taskID).
+			Updates(map[string]any{"task_id": nil, "revoked_at": gorm.Expr("COALESCE(revoked_at, ?)", time.Now())}).Error; err != nil {
+			return err
 		}
 		// These are association rows, so deleting the association preserves the
 		// workflow/production record and avoids a dangling task foreign key.
@@ -218,29 +225,14 @@ func (r *Repository) ActiveTaskCountForProjectIDs(userID string, projectIDs []st
 
 // 任务领取以数据库租约为真相；PostgreSQL 锁行跳过竞争任务，SQLite 继续依赖条件更新保证单实例原子性。
 func (r *Repository) ClaimNextTask(owner string, leaseDuration time.Duration) (*model.Task, error) {
-	var task model.Task
+	const available = "(status = ? OR (status = ? AND (lease_expires_at IS NULL OR lease_expires_at <= ?))) AND (next_poll_at IS NULL OR next_poll_at <= ?)"
 	now := time.Now()
-	leaseExpiresAt := now.Add(leaseDuration)
-	err := r.db.Transaction(func(tx *gorm.DB) error {
-		query := tx.Where("(status = ? OR (status = ? AND (lease_expires_at IS NULL OR lease_expires_at <= ?))) AND (next_poll_at IS NULL OR next_poll_at <= ?)", model.TaskStatusQueued, model.TaskStatusRunning, now, now).
-			Order("created_at asc").Limit(1)
-		if r.Dialect() == "postgres" {
-			query = query.Clauses(clause.Locking{Strength: "UPDATE", Options: "SKIP LOCKED"})
-		}
-		result := query.Find(&task)
-		if result.Error != nil {
-			return result.Error
-		}
-		if result.RowsAffected == 0 {
-			task = model.Task{}
-			return nil
-		}
-		claim := tx.Model(&model.Task{}).Where("id = ?", task.ID)
-		if r.Dialect() != "postgres" {
-			claim = claim.Where("(status = ? OR (status = ? AND (lease_expires_at IS NULL OR lease_expires_at <= ?))) AND (next_poll_at IS NULL OR next_poll_at <= ?)", model.TaskStatusQueued, model.TaskStatusRunning, now, now)
-		}
-		updated := claim.
-			Updates(map[string]any{
+	task := &model.Task{}
+	claimed, err := claimNextRow(r, task, func(task *model.Task) string { return task.ID }, now, available,
+		[]any{model.TaskStatusQueued, model.TaskStatusRunning, now, now},
+		"created_at asc",
+		func(now time.Time) map[string]any {
+			return map[string]any{
 				"status": model.TaskStatusRunning,
 				// 回查已被上游接收的任务时保留原进度（如“候车 · 前面 N 条”），避免每轮领取时文案来回跳。
 				"stage":            gorm.Expr("CASE WHEN provider_request_id <> '' THEN stage ELSE ? END", "后端接管任务"),
@@ -248,23 +240,15 @@ func (r *Repository) ClaimNextTask(owner string, leaseDuration time.Duration) (*
 				"attempts":         gorm.Expr("attempts + ?", 1),
 				"started_at":       gorm.Expr("COALESCE(started_at, ?)", now),
 				"lease_owner":      owner,
-				"lease_expires_at": leaseExpiresAt,
+				"lease_expires_at": now.Add(leaseDuration),
 				"next_poll_at":     nil,
 				"updated_at":       now,
-			})
-		if updated.Error != nil {
-			return updated.Error
-		}
-		if updated.RowsAffected == 0 {
-			task = model.Task{}
-			return nil
-		}
-		return tx.First(&task, "id = ?", task.ID).Error
-	})
-	if err != nil || task.ID == "" {
-		return nil, err
+			}
+		})
+	if err != nil {
+		return nil, fmt.Errorf("领取生成任务失败：%w", err)
 	}
-	return &task, nil
+	return claimed, nil
 }
 
 func (r *Repository) RenewTaskLease(id string, owner string, leaseDuration time.Duration) error {
@@ -403,10 +387,12 @@ func (r *Repository) SaveTaskCompletionWithRegistration(task *model.Task, expect
 			}
 			// 版本化资产绑定可能补充结果状态；与任务终态在同一事务保存。
 			if task.ResultJSON != storedResultJSON {
-				return tx.Model(&model.Task{}).Where("id = ?", task.ID).Update("result_json", task.ResultJSON).Error
+				if err := tx.Model(&model.Task{}).Where("id = ?", task.ID).Update("result_json", task.ResultJSON).Error; err != nil {
+					return err
+				}
 			}
 		}
-		return nil
+		return repo.syncTaskResourceReferences(task, true)
 	})
 }
 
@@ -447,6 +433,16 @@ func (r *Repository) UpdateTaskExecutionDiagnostic(userID, taskID, diagnosticJSO
 }
 
 func (r *Repository) CancelTaskIfStatus(userID string, id string, expected model.TaskStatus, now time.Time, intents ...model.TaskCancellationIntent) (bool, error) {
+	query := r.db.Model(&model.Task{}).Where("id = ? AND user_id = ? AND status = ?", id, userID, expected)
+	return cancelTask(query, now, intents...)
+}
+
+func (r *Repository) CancelQueuedTaskIfCurrent(task *model.Task, now time.Time, intent model.TaskCancellationIntent) (bool, error) {
+	query := r.db.Model(&model.Task{}).Where("id = ? AND user_id = ? AND status = ? AND updated_at = ?", task.ID, task.UserID, model.TaskStatusQueued, task.UpdatedAt)
+	return cancelTask(query, now, intent)
+}
+
+func cancelTask(query *gorm.DB, now time.Time, intents ...model.TaskCancellationIntent) (bool, error) {
 	updates := map[string]any{
 		"status": model.TaskStatusCancelled, "stage": "任务已取消", "error": "任务已取消", "completed_at": &now,
 		"lease_owner": "", "lease_expires_at": nil, "updated_at": now,
@@ -460,9 +456,7 @@ func (r *Repository) CancelTaskIfStatus(userID string, id string, expected model
 		updates["cancellation_source"], updates["cancellation_actor_id"], updates["cancellation_requested_at"] = intent.Source, intent.ActorID, intent.RequestedAt
 		updates["execution_diagnostic_json"] = string(diagnostic)
 	}
-	result := r.db.Model(&model.Task{}).
-		Where("id = ? AND user_id = ? AND status = ?", id, userID, expected).
-		Updates(updates)
+	result := query.Updates(updates)
 	return result.RowsAffected == 1, result.Error
 }
 
@@ -511,39 +505,24 @@ func (r *Repository) UpdateTaskProviderCancellation(id string, expected model.Pr
 
 // 对账任务同样使用数据库租约，多实例和服务重启后只会有一个 worker 查询同一上游任务。
 func (r *Repository) ClaimNextTaskProviderCancellation(owner string, leaseDuration time.Duration) (*model.Task, error) {
-	var task model.Task
+	const available = "status = ? AND provider_cancel_status = ? AND (provider_cancel_next_check_at IS NULL OR provider_cancel_next_check_at <= ?) AND (lease_expires_at IS NULL OR lease_expires_at <= ?)"
 	now := time.Now()
-	err := r.db.Transaction(func(tx *gorm.DB) error {
-		query := tx.Where(
-			"status = ? AND provider_cancel_status = ? AND (provider_cancel_next_check_at IS NULL OR provider_cancel_next_check_at <= ?) AND (lease_expires_at IS NULL OR lease_expires_at <= ?)",
-			model.TaskStatusCancelled, model.ProviderCancelStatusRequested, now, now,
-		).Order("provider_cancel_requested_at asc").Limit(1)
-		if r.Dialect() == "postgres" {
-			query = query.Clauses(clause.Locking{Strength: "UPDATE", Options: "SKIP LOCKED"})
-		}
-		if result := query.Find(&task); result.Error != nil || result.RowsAffected == 0 {
-			task = model.Task{}
-			return result.Error
-		}
-		claim := tx.Model(&model.Task{}).Where(
-			"id = ? AND status = ? AND provider_cancel_status = ? AND (lease_expires_at IS NULL OR lease_expires_at <= ?)",
-			task.ID, model.TaskStatusCancelled, model.ProviderCancelStatusRequested, now,
-		).Updates(map[string]any{
-			"lease_owner":              owner,
-			"lease_expires_at":         now.Add(leaseDuration),
-			"provider_cancel_attempts": gorm.Expr("provider_cancel_attempts + 1"),
-			"updated_at":               now,
+	task := &model.Task{}
+	claimed, err := claimNextRow(r, task, func(task *model.Task) string { return task.ID }, now, available,
+		[]any{model.TaskStatusCancelled, model.ProviderCancelStatusRequested, now, now},
+		"provider_cancel_requested_at asc",
+		func(now time.Time) map[string]any {
+			return map[string]any{
+				"lease_owner":              owner,
+				"lease_expires_at":         now.Add(leaseDuration),
+				"provider_cancel_attempts": gorm.Expr("provider_cancel_attempts + 1"),
+				"updated_at":               now,
+			}
 		})
-		if claim.Error != nil || claim.RowsAffected == 0 {
-			task = model.Task{}
-			return claim.Error
-		}
-		return tx.First(&task, "id = ?", task.ID).Error
-	})
-	if err != nil || task.ID == "" {
-		return nil, err
+	if err != nil {
+		return nil, fmt.Errorf("领取上游取消对账任务失败：%w", err)
 	}
-	return &task, nil
+	return claimed, nil
 }
 
 func (r *Repository) Tasks(userID string, limit int, projectID string, activeOnly bool) ([]model.Task, error) {
@@ -555,63 +534,27 @@ func (r *Repository) TasksWithWorkbenchKind(userID string, limit int, projectID 
 	if limit <= 0 || limit > 100 {
 		limit = 50
 	}
-	query := r.db.Select("id", "project_id", "type", "workbench_kind", "status", "stage", "media_stage", "media_recovery_json", "progress", "prompt", "operation", "provider", "model", "input_json", "result_json", "billing_order_id", "provider_request_id", "provider_cancel_status", "provider_cancel_error", "provider_cancel_attempts", "provider_cancel_requested_at", "provider_cancelled_at", "provider_cancel_next_check_at", "attempts", "started_at", "completed_at", "created_at", "updated_at", "agent_run_id", "generation_id", "approval_id", "authorized_charge_microcredits", "execution_diagnostic_json", "cancellation_source", "cancellation_actor_id", "cancellation_requested_at").
-		Where("user_id = ?", userID)
-	if strings.TrimSpace(projectID) != "" {
-		query = query.Where("project_id = ?", strings.TrimSpace(projectID))
-	}
+	query := r.workbenchTaskQuery(userID, projectID, workbenchKind)
 	if activeOnly {
 		query = query.Where("status IN ?", []model.TaskStatus{model.TaskStatusQueued, model.TaskStatusRunning})
 	}
-	if workbenchKind != "" {
-		taskType := "canvas_" + workbenchKind
-		if r.db.Dialector.Name() == "postgres" {
-			query = query.Where("(workbench_kind = ? AND type = ?) OR (type = ? AND input_json::jsonb -> 'metadata' ->> 'source' = ? AND input_json::jsonb -> 'metadata' ->> 'workbenchKind' = ?)", workbenchKind, taskType, taskType, "workbench", workbenchKind)
-		} else {
-			query = query.Where("(workbench_kind = ? AND type = ?) OR (type = ? AND json_extract(input_json, '$.metadata.source') = ? AND json_extract(input_json, '$.metadata.workbenchKind') = ?)", workbenchKind, taskType, taskType, "workbench", workbenchKind)
-		}
-	}
-	err := query.Order("created_at desc").Limit(limit).Find(&tasks).Error
+	err := query.Select(taskListColumns).Order("created_at desc, id desc").Limit(limit).Find(&tasks).Error
 	return tasks, err
 }
 
-// TasksWithWorkbenchKindPage returns a stable terminal history page and its total.
-func (r *Repository) TasksWithWorkbenchKindPage(userID string, page int, pageSize int, projectID string, workbenchKind string) ([]model.Task, int64, error) {
-	if page < 1 {
-		page = 1
-	}
-	if pageSize <= 0 || pageSize > 100 {
-		pageSize = 50
-	}
-	query := r.db.Model(&model.Task{}).Where("user_id = ?", userID)
-	if strings.TrimSpace(projectID) != "" {
-		query = query.Where("project_id = ?", strings.TrimSpace(projectID))
-	}
-	query = query.Where("status NOT IN ?", []model.TaskStatus{model.TaskStatusQueued, model.TaskStatusRunning})
-	if workbenchKind != "" {
-		taskType := "canvas_" + workbenchKind
-		if r.db.Dialector.Name() == "postgres" {
-			query = query.Where("(workbench_kind = ? AND type = ?) OR (type = ? AND input_json::jsonb -> 'metadata' ->> 'source' = ? AND input_json::jsonb -> 'metadata' ->> 'workbenchKind' = ?)", workbenchKind, taskType, taskType, "workbench", workbenchKind)
-		} else {
-			query = query.Where("(workbench_kind = ? AND type = ?) OR (type = ? AND json_extract(input_json, '$.metadata.source') = ? AND json_extract(input_json, '$.metadata.workbenchKind') = ?)", workbenchKind, taskType, taskType, "workbench", workbenchKind)
-		}
-	}
-	var total int64
-	if err := query.Count(&total).Error; err != nil {
-		return nil, 0, err
-	}
-	var tasks []model.Task
-	err := query.Select("id", "project_id", "type", "workbench_kind", "status", "stage", "media_stage", "media_recovery_json", "progress", "prompt", "operation", "provider", "model", "input_json", "result_json", "billing_order_id", "provider_request_id", "provider_cancel_status", "provider_cancel_error", "provider_cancel_attempts", "provider_cancel_requested_at", "provider_cancelled_at", "provider_cancel_next_check_at", "attempts", "started_at", "completed_at", "created_at", "updated_at", "agent_run_id", "generation_id", "approval_id", "authorized_charge_microcredits", "execution_diagnostic_json", "cancellation_source", "cancellation_actor_id", "cancellation_requested_at").
-		Order("created_at desc").Offset((page - 1) * pageSize).Limit(pageSize).Find(&tasks).Error
-	return tasks, total, err
-}
+const successfulWorkflowTaskBatchLimit = 200
 
 // SuccessfulWorkflowTasksForProject 返回需要补偿工作流产物的成功任务。
-// 不设分页，供项目详情读取时修复浏览器中断造成的历史断点。
+// 只读取尚未登记工作流步骤关联的任务，并限制单次补偿批量，避免项目历史越长读取放大。
 func (r *Repository) SuccessfulWorkflowTasksForProject(userID string, projectID string) ([]model.Task, error) {
 	var tasks []model.Task
-	err := r.db.Where("user_id = ? AND project_id = ? AND status = ?", userID, projectID, model.TaskStatusSucceeded).
-		Order("completed_at asc, created_at asc").Find(&tasks).Error
+	err := r.db.Model(&model.Task{}).
+		Select("tasks.id, tasks.user_id, tasks.project_id, tasks.type, tasks.status, tasks.input_json, tasks.result_json").
+		Where("tasks.user_id = ? AND tasks.project_id = ? AND tasks.status = ?", userID, projectID, model.TaskStatusSucceeded).
+		Where("NOT EXISTS (SELECT 1 FROM workflow_step_tasks w WHERE w.task_id = tasks.id)").
+		Order("tasks.completed_at asc, tasks.created_at asc").
+		Limit(successfulWorkflowTaskBatchLimit).
+		Find(&tasks).Error
 	return tasks, err
 }
 

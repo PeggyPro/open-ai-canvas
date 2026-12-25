@@ -71,16 +71,6 @@ func getGeminiJSON(ctx context.Context, config providerConfig, path string, targ
 	return doJSON(req, target)
 }
 
-func getGeminiBinary(ctx context.Context, config providerConfig, rawURL string) ([]byte, string, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
-	if err != nil {
-		return nil, "", err
-	}
-	req.Header.Set("x-goog-api-key", config.APIKey)
-	ApplyOutboundHeaders(req, config.Headers)
-	return doBinary(req)
-}
-
 func geminiVeoURL(baseURL string, path string) string {
 	return apiURLWithDefaultPrefix(baseURL, path, "/v1beta")
 }
@@ -204,6 +194,27 @@ func sameProviderOrigin(baseURL string, rawURL string) bool {
 	return strings.EqualFold(base.Scheme, target.Scheme) && strings.EqualFold(base.Host, target.Host)
 }
 
+func providerRequestClient(timeout time.Duration, proxyURL, requestKind string) *http.Client {
+	client := OutboundHTTPClientWithProxy(timeout, proxyURL)
+	validateRedirect := client.CheckRedirect
+	if validateRedirect == nil {
+		return client
+	}
+	client.CheckRedirect = func(next *http.Request, via []*http.Request) error {
+		if requestKind == "download" && next.URL.Scheme != "https" {
+			return errors.New("结果下载仅允许 HTTPS 重定向")
+		}
+		// 跨源重定向不能携带鉴权头或渠道自定义 Header（x-goog-api-key、x-api-key
+		// 不在标准库自动剥离的名单里）。所有请求类型都按同一规则清空后只恢复默认头。
+		if len(via) > 0 && !sameProviderOrigin(via[0].URL.String(), next.URL.String()) {
+			next.Header = make(http.Header)
+			ApplyDefaultOutboundHeaders(next)
+		}
+		return validateRedirect(next, via)
+	}
+	return client
+}
+
 func doJSON(req *http.Request, target interface{}) error {
 	data, mimeType, err := doBinary(req)
 	if err != nil {
@@ -237,6 +248,8 @@ func doJSON(req *http.Request, target interface{}) error {
 	return nil
 }
 
+type providerProxyURLKey struct{}
+
 func doBinary(req *http.Request) ([]byte, string, error) {
 	return doBinaryWithConsumer(req, nil)
 }
@@ -244,6 +257,21 @@ func doBinary(req *http.Request) ([]byte, string, error) {
 func settleAudioBillingBeforeProviderRequest(req *http.Request, requestKind string) error {
 	metadata, ok := req.Context().Value(providerAnalyticsKey{}).(providerAnalyticsContext)
 	if !ok || metadata.Capability != "audio" || requestKind != "create" || metadata.Billing == nil || metadata.BillingOrderID == "" {
+		return nil
+	}
+	order, err := metadata.Billing.BillingOrder(metadata.BillingOrderID)
+	if err != nil {
+		return billingSettlementError{Err: err}
+	}
+	if order == nil {
+		return billingSettlementError{Err: errors.New("音频计费订单不存在")}
+	}
+	// Qwen TTS 的 Token 用量来自本次响应，出站前尚无可结算的用量。
+	// 其他音频仍按原报价在首次 create 出站时扣费。
+	if order.BillingMode == "token" {
+		if order.Status != model.BillingStatusRunning {
+			return billingSettlementError{Err: errors.New("音频用量计费订单不在执行中")}
+		}
 		return nil
 	}
 	if err := metadata.Billing.SettleBilling(metadata.BillingOrderID, metadata.ProviderRequestID); err != nil {
@@ -273,7 +301,7 @@ func doBinaryWithConsumer(req *http.Request, onChunk func(string, []byte)) ([]by
 	cacheManagementRequest := requestKind == "cache-create" || requestKind == "cache-delete"
 	responseLimit := maxProviderResponseBytes
 	channelID := ""
-	channelProxyURL := ""
+	channelProxyURL, _ := req.Context().Value(providerProxyURLKey{}).(string)
 	if metadata, ok := req.Context().Value(providerAnalyticsKey{}).(providerAnalyticsContext); ok && metadata.Service != nil {
 		runtimeService = metadata.Service
 		coordinator = metadata.Service.coordinator
@@ -316,7 +344,7 @@ func doBinaryWithConsumer(req *http.Request, onChunk func(string, []byte)) ([]by
 			defer release()
 		}
 	}
-	if _, err := ValidateOutboundURL(req.URL.String()); err != nil {
+	if _, err := ValidateOutboundURLWithProxy(req.URL.String(), channelProxyURL); err != nil {
 		err = providerRequestNotStartedError{Err: err}
 		recordProviderRequest(req, startedAt, 0, nil, err)
 		return nil, "", err
@@ -326,7 +354,7 @@ func doBinaryWithConsumer(req *http.Request, onChunk func(string, []byte)) ([]by
 		recordProviderRequest(req, startedAt, 0, nil, err)
 		return nil, "", err
 	}
-	client := OutboundHTTPClientWithProxy(requestTimeout, channelProxyURL)
+	client := providerRequestClient(requestTimeout, channelProxyURL, requestKind)
 	resp, err := client.Do(req)
 	if err != nil {
 		err = providerConnectionError(err)
@@ -337,6 +365,9 @@ func doBinaryWithConsumer(req *http.Request, onChunk func(string, []byte)) ([]by
 		return nil, "", err
 	}
 	defer resp.Body.Close()
+	if delay, ok := req.Context().Value(providerRetryAfterKey{}).(*time.Duration); ok {
+		*delay = parseRetryAfter(resp.Header.Get("Retry-After"), time.Now())
+	}
 	if resp.ContentLength > responseLimit {
 		err = fmt.Errorf("上游响应超过 %s 限制", formatStorageLimit(responseLimit))
 		recordProviderRequest(req, startedAt, resp.StatusCode, nil, err)
@@ -387,6 +418,12 @@ func doBinaryWithConsumer(req *http.Request, onChunk func(string, []byte)) ([]by
 		_ = runtimeService.RecordChannelResult(req.Context(), channelID, false)
 	}
 	return data, mimeType, nil
+}
+
+type providerRetryAfterKey struct{}
+
+func withProviderRetryAfter(ctx context.Context, delay *time.Duration) context.Context {
+	return context.WithValue(ctx, providerRetryAfterKey{}, delay)
 }
 
 func providerRequestKindFromContext(ctx context.Context) string {
@@ -450,13 +487,17 @@ func recordProviderRequest(req *http.Request, startedAt time.Time, statusCode in
 		apiFormat = "gemini"
 	}
 	callLog := model.ApiCallLog{
-		UserID: metadata.UserID, TraceID: metadata.TraceID, RequestID: metadata.RequestID, ChannelID: metadata.ChannelID, TaskID: metadata.TaskID, BillingOrderID: metadata.BillingOrderID,
+		APICallProtocol: metadata.Protocol,
+		UserID:          metadata.UserID, TraceID: metadata.TraceID, RequestID: metadata.RequestID, ChannelID: metadata.ChannelID, TaskID: metadata.TaskID, BillingOrderID: metadata.BillingOrderID,
 		Source: "backend-task", Capability: metadata.Capability, Operation: metadata.Operation,
 		RequestKind: requestKind, Billable: providerRequestIsBillable(req.Method, requestKind),
 		APIFormat: apiFormat, Method: req.Method, Path: req.URL.Path, Model: metadata.Model,
 		Status: status, StatusCode: statusCode, DurationMs: time.Since(startedAt).Milliseconds(),
 		ErrorCode: errorCode, Error: errorText, ConcurrencyLimit: metadata.ConcurrencyLimit, UpstreamURL: req.URL.Scheme + "://" + req.URL.Host + req.URL.Path,
 		ProviderRequestID: metadata.ProviderRequestID, RequestContentType: req.Header.Get("Content-Type"), RequestBody: requestPayloadForLog(req), ResponseBody: SanitizeAPICallPayload(responseBody, ""),
+	}
+	if requestKind == "create" {
+		callLog.GenerationContentJSON = metadata.GenerationContentJSON
 	}
 	channelSlotFailure := false
 	if code, message := ChannelSlotFailureDetails(requestErr); code != "" {
@@ -475,6 +516,19 @@ func recordProviderRequest(req *http.Request, startedAt time.Time, statusCode in
 		}
 	}
 	metadata.Service.EnrichAPICallLog(&callLog, responseBody)
+	if metadata.ProtocolReceipt != nil && (requestKind == "create" || requestKind == "poll") {
+		if requestKind == "create" {
+			callLog.ProviderRequestID = ""
+		}
+		if requestErr == nil && statusCode >= 200 && statusCode < 300 {
+			if receipt, err := metadata.ProtocolReceipt.decode(responseBody); err == nil {
+				callLog.ProviderStatus = firstNonEmpty(callLog.ProviderStatus, string(receipt.Status))
+				if requestKind == "create" {
+					callLog.ProviderRequestID = receipt.TaskID
+				}
+			}
+		}
+	}
 	callLog.Error = withUserVisibleLogError(requestErr, callLog.Error)
 	if err := metadata.Service.LogAPICall(callLog); err != nil {
 		// 本地策略、熔断、并发槽、SSRF 和请求构造失败都发生在
@@ -721,5 +775,11 @@ func mediaBytes(media providerMedia) ([]byte, string, error) {
 	if err != nil {
 		return nil, "", err
 	}
-	return raw, normalizedMediaMimeType(defaultString(mimeType, media.Type), raw), nil
+	normalized := normalizedMediaMimeType(defaultString(mimeType, media.Type), raw)
+	// MIME 会写入 multipart 的 Content-Type 头；含 CR/LF 的值可注入额外头部。
+	parsed, _, parseErr := mime.ParseMediaType(normalized)
+	if parseErr != nil || parsed == "" {
+		return nil, "", errors.New("参考素材的 MIME 类型无效")
+	}
+	return raw, parsed, nil
 }

@@ -15,10 +15,16 @@ import (
 
 // Models 是应用持久化表的唯一清单，服务启动和跨数据库迁移必须共用它。
 func Models() []any {
-	return []any{
+	return append(teamModels(), []any{
+		&model.ChannelWebsite{},
+		&model.ChannelCatalogSnapshot{},
+		&model.ChannelProtocolSelection{},
 		&model.CloudAgentExecution{},
+		&model.CloudAgentHistoryArchive{},
 		&model.UploadReservation{},
+		&model.UploadStorageLock{},
 		&model.CloudAgentPiSession{},
+		&model.AgentStorageUsage{},
 		&model.CloudAgentEventRecord{},
 		&model.CloudAgentMessageRecord{},
 		&model.CloudAgentCanvasMutation{},
@@ -31,6 +37,11 @@ func Models() []any {
 		&model.AgentMemoryRevision{},
 		&model.AgentMemoryDocument{},
 		&model.AgentMemoryDocumentRevision{},
+		&model.MCPServerTemplate{},
+		&model.MCPConnection{},
+		&model.MCPConnectionGrant{},
+		&model.MCPStorageUsage{},
+		&model.MCPToolExecution{},
 		&model.User{},
 		&model.UserGroup{},
 		&model.UserGroupChannel{},
@@ -40,6 +51,8 @@ func Models() []any {
 		&model.UserIdentity{},
 		&model.OAuthState{},
 		&model.EmailVerificationCode{},
+		&model.EmailLog{},
+		&model.UserNotificationSetting{},
 		&model.AuthVerification{},
 		&model.NotificationQuota{},
 		&model.SMSChannel{},
@@ -53,6 +66,7 @@ func Models() []any {
 		&model.LogicalModelRoute{},
 		&model.RouteAttempt{},
 		&model.ApiCallLog{},
+		&model.SiteTrafficEvent{},
 		&model.ModelPricing{},
 		&model.CreditAccount{},
 		&model.CreditLedgerEntry{},
@@ -60,6 +74,7 @@ func Models() []any {
 		&model.ReferralBinding{},
 		&model.ReferralCommission{},
 		&model.BillingOrder{},
+		&model.MediaParseLog{},
 		&model.TopupProduct{},
 		&model.PaymentProviderConfig{},
 		&model.PaymentOrder{},
@@ -73,9 +88,14 @@ func Models() []any {
 		&model.AdminAuditEvent{},
 		&model.UserDailyActivity{},
 		&model.SystemSetting{},
+		&model.DatabaseBackup{},
 		&model.PluginPlatformState{},
 		&model.UserPluginState{},
 		&model.ArkPrivateAssetBinding{},
+		&model.ArkPortraitSession{},
+		&model.ArkPortraitGroup{},
+		&model.ArkPortraitAsset{},
+		&model.ArkPortraitGroupGrant{},
 		&model.UserOSSSetting{},
 		&model.StorageLocation{},
 		&model.UserDailyUploadUsage{},
@@ -88,6 +108,8 @@ func Models() []any {
 		&model.Tool{},
 		&model.ToolFavorite{},
 		&model.Resource{},
+		&model.ResourceObject{},
+		&model.ResourceObjectPin{},
 		&model.ResourceDeletionJob{},
 		&model.ResourceOffloadJob{},
 		&model.AnnouncementImageDraft{},
@@ -101,6 +123,14 @@ func Models() []any {
 		&model.VoiceProfile{},
 		&model.CharacterVoiceBinding{},
 		&model.Project{},
+		&model.EcommerceProject{},
+		&model.EcommerceKnowledgeSource{},
+		&model.EcommerceKnowledgeEntry{},
+		&model.EcommerceCreativeRecommendation{},
+		&model.EcommerceAgentAnalysis{},
+		&model.EcommerceAgentRun{},
+		&model.EcommerceAgentPage{},
+		&model.EcommerceAgentCanvasVersion{},
 		&model.StyleProfile{},
 		&model.ProjectUnit{},
 		&model.CanvasUnitLink{},
@@ -120,27 +150,50 @@ func Models() []any {
 		&model.CanvasEditLease{},
 		&model.WorkbenchTool{},
 		&model.WorkbenchPreset{},
+		&model.PoseLibrarySource{},
+		&model.PoseLibraryItem{},
+		&model.InspirationFeedEntry{},
+		&model.DiscoverCanvas{},
+		&model.DiscoverCanvasLike{},
+		&model.DiscoverCanvasClone{},
 		&model.CanvasShare{},
+		&model.CanvasTransferExport{},
+		&model.CanvasTransferImport{},
 		&model.PromptTemplate{},
 		&model.UserPromptCustomization{},
 		&model.Announcement{},
 		&model.UserAnnouncementRead{},
 		&model.BannerAnnouncement{},
 		&model.Task{},
+		&model.TaskResourceReference{},
 		&model.CreationRun{},
 		&model.CreationSubmission{},
+		&model.CreationConversation{},
+		&model.CreationConversationMessage{},
+		&model.CreationConversationResource{},
 		&model.TaskTextDelta{},
 		&model.TaskLog{},
 		&model.Result{},
 		&model.UserFeedback{},
 		&model.DramaProduction{},
+		&model.DramaSettingsPreset{},
 		&model.DramaCast{},
 		&model.DramaEpisode{},
 		&model.DramaShot{},
 		&model.DramaTake{},
 		&model.DramaSegment{},
 		&model.DramaJob{},
-	}
+		&model.EcommerceRound{},
+		&model.BridgeDevice{},
+		&model.BridgePairingSession{},
+		&model.BridgeCapabilitySnapshot{},
+		&model.BridgeJob{},
+		&model.BridgeJobAttempt{},
+		&model.BridgeControlOutbox{},
+		&model.BridgeJobEvent{},
+		&model.BridgeArtifact{},
+		&model.BridgeSessionGrant{},
+	}...)
 }
 
 func migrateSchemaV1(db *gorm.DB) error {
@@ -245,7 +298,10 @@ func migrateChannelModelPriceTierSelectors(db *gorm.DB) error {
 		return fmt.Errorf("读取规格价格档：%w", err)
 	}
 	for _, tier := range tiers {
-		selector := model.DecodeSKUSelector(tier.SelectorJSON)
+		selector, err := model.DecodeSKUSelector(tier.SelectorJSON)
+		if err != nil {
+			return fmt.Errorf("解析规格价格档 %s 选择器：%w", tier.ID, err)
+		}
 		if len(selector) == 0 {
 			selector = map[string]string{}
 			if resolution := strings.TrimSpace(tier.Resolution); resolution != "" && resolution != "*" {

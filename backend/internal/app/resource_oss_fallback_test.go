@@ -22,6 +22,7 @@ func newResourceFallbackTestService(t *testing.T) (*Service, *gorm.DB) {
 	if err := db.AutoMigrate(
 		&model.Resource{},
 		&model.UploadReservation{},
+		&model.UploadStorageLock{},
 		&model.UserStorageGrant{},
 		&model.UserStorageState{},
 		&model.UserOSSSetting{},
@@ -99,6 +100,10 @@ func TestStoreResourceLocalPathUnaffectedByOSS(t *testing.T) {
 
 func seedOSSEnabled(t *testing.T, db *gorm.DB, userID string, endpoint string) {
 	t.Helper()
+	platform := model.SystemSetting{Key: ossSettingKey, ValueJSON: `{"allowUserS3":true}`}
+	if err := db.Create(&platform).Error; err != nil {
+		t.Fatal(err)
+	}
 	setting := model.UserOSSSetting{
 		ID:        newID(),
 		UserID:    userID,

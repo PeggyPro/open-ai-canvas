@@ -27,28 +27,60 @@ func (s *Service) activeResourceOSSSetting(userID string) (ossSettingValue, stri
 	if err != nil {
 		return ossSettingValue{}, "", false, err
 	}
-	userAllowed := value.Provider != s3Provider || systemValue.AllowUserS3
+	userAllowed := systemValue.AllowUserS3
 	if userSetting != nil && value.Enabled && userAllowed {
 		value, err = validateActiveOSSSetting(value, "用户 OSS 尚未启用", "你的 OSS 配置不完整")
-		return value, firstNonEmpty(value.StorageLocationID, userSetting.ID), true, err
+		if err == nil {
+			value, err = s.ensureResourceStorageLocation("user", userID, value)
+		}
+		return value, value.StorageLocationID, true, err
 	}
 	if !systemValue.Enabled {
 		return ossSettingValue{}, "", false, nil
 	}
 	systemValue, err = validateActiveOSSSetting(systemValue, "管理员尚未启用 OSS", "平台 OSS 配置不完整，请联系管理员")
+	if err == nil {
+		systemValue, err = s.ensureResourceStorageLocation("platform", "", systemValue)
+	}
 	return systemValue, systemValue.StorageLocationID, true, err
+}
+
+// 所有云存储上传都登记不可变位置，不能只依赖 S3 连接测试生成的归属记录。
+func (s *Service) ensureResourceStorageLocation(scope, ownerID string, value ossSettingValue) (ossSettingValue, error) {
+	if value.StorageLocationID != "" {
+		location, err := s.repo.StorageLocation(value.StorageLocationID)
+		if err == nil && location.Scope == scope && location.OwnerID == ownerID && location.LocationDigest == storageLocationDigest(value) {
+			return value, nil
+		}
+		if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+			return value, err
+		}
+	}
+	location, err := s.upsertStorageLocation(scope, ownerID, value)
+	if err != nil {
+		return value, err
+	}
+	value.StorageLocationID = location.ID
+	return value, nil
 }
 
 func (s *Service) ossSettingForResource(userID string, resource *model.Resource) (ossSettingValue, error) {
 	var setting ossSettingValue
 	var err error
 	if resource.StorageSettingID != "" {
-		_, setting, err = s.storageLocationValue(resource.StorageSettingID)
+		var location *model.StorageLocation
+		location, setting, err = s.storageLocationValue(resource.StorageSettingID)
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			_, setting, err = s.readUserOSSSettingByID(userID, resource.StorageSettingID)
 		}
 		if err == nil {
-			_, current, currentErr := s.readUserOSSSetting(userID)
+			var current ossSettingValue
+			var currentErr error
+			if location != nil && location.Scope == "platform" {
+				_, current, currentErr = s.readOSSSetting()
+			} else {
+				_, current, currentErr = s.readUserOSSSetting(userID)
+			}
 			if currentErr != nil {
 				return ossSettingValue{}, currentErr
 			}
@@ -80,6 +112,12 @@ func (s *Service) ossSettingForResource(userID string, resource *model.Resource)
 	}
 	setting.Endpoint = firstNonEmpty(resource.Endpoint, setting.Endpoint)
 	setting.Bucket = firstNonEmpty(resource.Bucket, setting.Bucket)
+	if setting.Provider == volcengineTOSProvider {
+		// 资源不记录地域；平台换地域后旧资源仍按自身域名里的地域签名。
+		if region, ok := tosRegionFromEndpoint(setting.Endpoint); ok {
+			setting.Region = region
+		}
+	}
 	// CDN 是具体存储位置的出口，不得在 provider/endpoint/bucket 不匹配时继续沿用，
 	// 否则切换到七牛后会把历史阿里云 objectKey 拼成七牛域名。
 	if !resourceMatchesSetting || (resourceProvider != "" && resourceProvider != setting.Provider) {
@@ -139,8 +177,8 @@ func validateActiveOSSSetting(setting ossSettingValue, disabledMessage string, i
 	if !setting.Enabled {
 		return ossSettingValue{}, BadAuthRequest(disabledMessage)
 	}
-	if setting.Provider != aliyunOSSProvider && setting.Provider != tencentCOSProvider && setting.Provider != qiniuKodoProvider && setting.Provider != s3Provider {
-		return ossSettingValue{}, BadAuthRequest("仅支持阿里云 OSS、腾讯云 COS、七牛云 Kodo 和通用 S3")
+	if !supportedOSSProvider(setting.Provider) {
+		return ossSettingValue{}, BadAuthRequest(unsupportedOSSProviderMessage)
 	}
 	if setting.Bucket == "" || setting.Endpoint == "" || setting.AccessKeyID == "" || setting.AccessKeySecret == "" {
 		return ossSettingValue{}, BadAuthRequest(incompleteMessage)

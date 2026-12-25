@@ -11,9 +11,11 @@ import (
 	"fmt"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
+	"yingce/backend/internal/imagebilling"
 	"yingce/backend/internal/kernel"
 	"yingce/backend/internal/model"
 )
@@ -32,42 +34,67 @@ func reserveBillingOrder(tx *gorm.DB, order *model.BillingOrder) error {
 		order.ReservedAmountMicrocredits = order.AmountMicrocredits
 	}
 	account := model.CreditAccount{UserID: order.UserID}
-	if err := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&account).Error; err != nil {
-		return err
+	if order.TeamID != "" {
+		if err := validateTeamBillingReservation(tx, order); err != nil {
+			return err
+		}
+	} else {
+		order.BillingAccountID = model.PersonalCreditAccountID(order.UserID)
+		if err := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&account).Error; err != nil {
+			return err
+		}
 	}
-	updated := tx.Model(&model.CreditAccount{}).
-		Where("user_id = ? AND available_microcredits >= ?", order.UserID, order.AmountMicrocredits).
-		Updates(map[string]any{
-			"available_microcredits": gorm.Expr("available_microcredits - ?", order.AmountMicrocredits),
-			"reserved_microcredits":  gorm.Expr("reserved_microcredits + ?", order.AmountMicrocredits),
-			"version":                gorm.Expr("version + 1"),
-			"updated_at":             time.Now(),
-		})
-	if updated.Error != nil {
-		return updated.Error
-	}
-	if updated.RowsAffected != 1 {
-		return ErrInsufficientCredits
-	}
-	if err := tx.First(&account, "user_id = ?", order.UserID).Error; err != nil {
+	updatedAccount, alloc, err := reserveAccountForOrder(tx, order)
+	if err != nil {
 		return err
 	}
 	if err := tx.Create(order).Error; err != nil {
 		return err
 	}
 	return tx.Create(&model.CreditLedgerEntry{
-		ID:                         newRepositoryID(),
-		UserID:                     order.UserID,
+		ID:        newRepositoryID(),
+		UserID:    order.UserID,
+		AccountID: order.BillingAccountID, TeamID: order.TeamID, MembershipID: order.MembershipID,
 		Type:                       model.CreditLedgerReserve,
-		AvailableDeltaMicrocredits: -order.AmountMicrocredits,
-		ReservedDeltaMicrocredits:  order.AmountMicrocredits,
-		AvailableAfterMicrocredits: account.AvailableMicrocredits,
-		ReservedAfterMicrocredits:  account.ReservedMicrocredits,
+		AvailableDeltaMicrocredits: -alloc.General,
+		ReservedDeltaMicrocredits:  alloc.General,
+		AvailableAfterMicrocredits: updatedAccount.AvailableMicrocredits,
+		ReservedAfterMicrocredits:  updatedAccount.ReservedMicrocredits,
 		BillingOrderID:             order.ID,
 		Model:                      order.Model,
 		ChannelID:                  order.ChannelID,
 		Scene:                      order.Scene,
+		Note:                       referenceVideoLedgerNote(*order),
 	}).Error
+}
+
+// referenceVideoLedgerNote 在账单流水里写明参考视频秒数和计费状态；没有参考视频时为空。
+func referenceVideoLedgerNote(order model.BillingOrder) string {
+	if order.ReferenceVideoCount <= 0 {
+		return ""
+	}
+	status := "未计费"
+	if order.ReferenceVideoBilled {
+		status = "已计费"
+	}
+	if order.ReferenceVideoMillis <= 0 {
+		return fmt.Sprintf("参考视频 %d 个%s", order.ReferenceVideoCount, status)
+	}
+	seconds := fmt.Sprintf("%.1f", float64(order.ReferenceVideoMillis)/1000)
+	if order.ReferenceVideoMillis%1000 == 0 {
+		seconds = fmt.Sprintf("%d", order.ReferenceVideoMillis/1000)
+	}
+	return "参考视频 " + seconds + " 秒" + status
+}
+
+func joinLedgerNotes(notes ...string) string {
+	parts := make([]string, 0, len(notes))
+	for _, note := range notes {
+		if note = strings.TrimSpace(note); note != "" {
+			parts = append(parts, note)
+		}
+	}
+	return strings.Join(parts, "；")
 }
 
 func (r *Repository) BillingOrder(id string) (*model.BillingOrder, error) {
@@ -116,27 +143,35 @@ func (r *Repository) BillingOrdersByTaskIDs(userID string, taskIDs []string) (ma
 	return result, nil
 }
 
-// AutoRefundableBillingOrders 返回审核队列中可以自动退回的订单。上游已确认生成作品
-// 的订单（任务带作品检查点，或结果保存失败）不在其中：作品可能已经交付或稍后补交付，
-// 自动退款会让平台承担上游费用，同时让用户的“重试保存”失效。
-func (r *Repository) AutoRefundableBillingOrders(limit int) ([]model.BillingOrder, error) {
-	var items []model.BillingOrder
-	err := r.db.Model(&model.BillingOrder{}).
-		Joins("LEFT JOIN tasks ON tasks.id = billing_orders.task_id").
-		Where(
-			"billing_orders.status = ? OR (billing_orders.status = ? AND billing_orders.updated_at < ?) OR (billing_orders.status = ? AND tasks.status IN ?)",
-			model.BillingStatusUncertain, model.BillingStatusRunning, time.Now().Add(-40*time.Minute), model.BillingStatusReserved,
-			[]model.TaskStatus{model.TaskStatusFailed, model.TaskStatusCancelled},
-		).
-		Where("tasks.id IS NULL OR (COALESCE(tasks.media_recovery_json, '') = '' AND COALESCE(tasks.execution_diagnostic_json, '') NOT LIKE ?)", `%"code":"result_persistence_failed"%`).
-		Where("tasks.id IS NULL OR (COALESCE(tasks.workbench_kind, '') <> ? AND LOWER(COALESCE(tasks.type, '')) NOT LIKE ? AND LOWER(REPLACE(COALESCE(tasks.input_json, ''), ' ', '')) NOT LIKE ? AND LOWER(REPLACE(COALESCE(tasks.input_json, ''), ' ', '')) NOT LIKE ?)", model.WorkbenchKindAudio, "%audio%", `%"mode":"audio"%`, `%"workbenchkind":"audio"%`).
-		// A detached legacy order with no capability and no task cannot be
-		// classified as non-audio. Treat NULL, empty, and whitespace-only
-		// capabilities as unknown so an old audio order cannot be returned merely
-		// because its task was deleted.
-		Where("(NULLIF(TRIM(billing_orders.capability), '') IS NOT NULL AND LOWER(TRIM(billing_orders.capability)) <> ?) OR (NULLIF(TRIM(billing_orders.capability), '') IS NULL AND tasks.id IS NOT NULL)", strings.ToLower(model.WorkbenchKindAudio)).
-		Select("billing_orders.*").Order("billing_orders.created_at desc").Limit(limit).Find(&items).Error
+type BillingAutoRefundCursor struct {
+	CreatedAt time.Time
+	ID        string
+}
+
+// AutoRefundableBillingOrders 只自动退回通用任务已失败或取消、且没有作品交付证据的订单。
+// 无通用任务的订单可能属于电商等独立运行域，不能把缺少 tasks 行当作停止执行的证据。
+func (r *Repository) AutoRefundableBillingOrders(limit int, before *BillingAutoRefundCursor) ([]BillingAutoRefundCursor, error) {
+	var items []BillingAutoRefundCursor
+	query := autoRefundableBillingQuery(r.db)
+	if before != nil {
+		query = query.Where("billing_orders.created_at < ? OR (billing_orders.created_at = ? AND billing_orders.id < ?)", before.CreatedAt, before.CreatedAt, before.ID)
+	}
+	// 扫描只读取定位字段；退款事务重新检查资格并读取完整订单。
+	err := query.Select("billing_orders.id", "billing_orders.created_at").
+		Order("billing_orders.created_at desc, billing_orders.id desc").Limit(limit).Find(&items).Error
 	return items, err
+}
+
+func autoRefundableBillingQuery(db *gorm.DB) *gorm.DB {
+	return db.Model(&model.BillingOrder{}).
+		Joins("JOIN tasks ON tasks.id = billing_orders.task_id").
+		Where("billing_orders.status IN ? OR (billing_orders.status = ? AND billing_orders.updated_at < ?)",
+			[]model.BillingStatus{model.BillingStatusUncertain, model.BillingStatusReserved}, model.BillingStatusRunning, time.Now().Add(-40*time.Minute)).
+		Where("tasks.status IN ?", []model.TaskStatus{model.TaskStatusFailed, model.TaskStatusCancelled}).
+		// 旧音频订单可能只在任务或输入里标识能力；游标扫描和锁内复核必须使用同一条件。
+		Where("LOWER(TRIM(COALESCE(billing_orders.capability, ''))) <> ? AND LOWER(TRIM(COALESCE(tasks.workbench_kind, ''))) <> ? AND LOWER(COALESCE(tasks.type, '')) NOT LIKE ?", model.WorkbenchKindAudio, model.WorkbenchKindAudio, "%audio%").
+		Where("LOWER(REPLACE(COALESCE(tasks.input_json, ''), ' ', '')) NOT LIKE ? AND LOWER(REPLACE(COALESCE(tasks.input_json, ''), ' ', '')) NOT LIKE ?", `%"mode":"audio"%`, `%"workbenchkind":"audio"%`).
+		Where("COALESCE(tasks.media_recovery_json, '') = '' AND COALESCE(tasks.execution_diagnostic_json, '') NOT LIKE ?", `%"code":"result_persistence_failed"%`)
 }
 
 func (r *Repository) AdminBillingOrders(status string, keyword string, limit int, offset int) ([]model.BillingOrder, int64, error) {
@@ -168,6 +203,23 @@ func (r *Repository) AdminBillingOrders(status string, keyword string, limit int
 	return items, total, nil
 }
 
+// BillingOrderHasTerminalFailure 只读取该次订单的明确上游失败证据，不借用重试后的任务状态。
+func (r *Repository) BillingOrderHasTerminalFailure(orderID string) (bool, error) {
+	var count int64
+	err := r.db.Model(&model.ApiCallLog{}).
+		Where("billing_order_id = ? AND billable = ? AND request_kind = ? AND status = ? AND error_code IN ?", orderID, true, "create", model.ApiCallStatusFailed, []string{"task_failed", "task_cancelled"}).
+		Count(&count).Error
+	return count > 0, err
+}
+
+func (r *Repository) BillingOrderHasSuccessfulBillableCall(orderID string) (bool, error) {
+	var count int64
+	err := r.db.Model(&model.ApiCallLog{}).
+		Where("billing_order_id = ? AND billable = ? AND status = ?", orderID, true, model.ApiCallStatusSucceeded).
+		Count(&count).Error
+	return count > 0, err
+}
+
 func (r *Repository) TaskHasSuccessfulBillableCall(taskID string) (bool, error) {
 	var count int64
 	err := r.db.Model(&model.ApiCallLog{}).
@@ -180,6 +232,8 @@ type BillingUsage struct {
 	InputTokens  int64
 	OutputTokens int64
 	CachedTokens int64
+	// CacheWriteTokens 已计入 InputTokens。
+	CacheWriteTokens int64
 }
 
 func (r *Repository) BillingUsage(orderID string) (*BillingUsage, error) {
@@ -198,7 +252,7 @@ func billingUsage(db *gorm.DB, orderID string) (*BillingUsage, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &BillingUsage{InputTokens: log.InputTokens, OutputTokens: log.OutputTokens, CachedTokens: log.CachedTokens}, nil
+	return &BillingUsage{InputTokens: log.InputTokens, OutputTokens: log.OutputTokens, CachedTokens: log.CachedTokens, CacheWriteTokens: log.CacheWriteTokens}, nil
 }
 
 const (
@@ -207,6 +261,11 @@ const (
 )
 
 func tokenSettlementUsage(db *gorm.DB, order model.BillingOrder) (*BillingUsage, string, error) {
+	// 参考视频不计费的视频订单：上游 usage 含参考视频用量，不能直接计费；
+	// 改用提交时只按生成时长固化的公式快照结算。
+	if order.Capability == "video" && order.ReferenceVideoCount > 0 && !order.ReferenceVideoBilled && order.VideoFormulaTokens > 0 {
+		return &BillingUsage{OutputTokens: order.VideoFormulaTokens}, billingUsageSourceVideoFormula, nil
+	}
 	usage, err := billingUsage(db, order.ID)
 	if err != nil && !errors.Is(err, ErrBillingUsageUnavailable) {
 		return nil, "", err
@@ -244,14 +303,22 @@ func (r *Repository) MarkBillingRunning(id string) error {
 		return nil
 	}
 	var order model.BillingOrder
-	if err := r.db.Select("id", "status").First(&order, "id = ?", id).Error; err != nil {
+	if err := r.db.Select("id", "status", "task_id", "capability").First(&order, "id = ?", id).Error; err != nil {
 		return err
 	}
-	if order.Status == model.BillingStatusRunning || order.Status == model.BillingStatusSettled {
-		// Reclaimed detached polling tasks can already have consumed the quoted
-		// audio order before the worker lease was lost. Treat both states as
-		// idempotent so recovery never attempts to reopen a settled order.
+	if order.Status == model.BillingStatusRunning {
 		return nil
+	}
+	if order.Status == model.BillingStatusSettled {
+		// 音频出站前已扣定，租约恢复后的回查不可再次冻结或重开订单。
+		audio, err := billingOrderIsAudio(r.db, order)
+		if err != nil {
+			return err
+		}
+		if audio {
+			return nil
+		}
+		return ErrBillingStateConflict
 	}
 	now := time.Now()
 	result := r.db.Model(&model.BillingOrder{}).
@@ -273,114 +340,108 @@ func (r *Repository) MarkBillingUncertain(id string, errorText string) error {
 		Updates(map[string]any{"status": model.BillingStatusUncertain, "error": errorText, "updated_at": time.Now()}).Error
 }
 
-// ReleaseBillingReservation returns a pre-execution audio reservation to the
-// user's available balance. It is intentionally distinct from a refund: the
-// order is terminally released and cannot be restored as a consumed call.
+// ReleaseBillingReservation 仅释放确认未出站的音频预授权，不产生退款或重新扣费的资格。
 func (r *Repository) ReleaseBillingReservation(id string, reason string) error {
 	if id == "" {
 		return nil
 	}
 	return r.db.Transaction(func(tx *gorm.DB) error {
-		return releaseBillingReservationTx(tx, id, reason, []model.BillingStatus{model.BillingStatusReserved, model.BillingStatusRunning})
+		return releaseBillingReservationTx(tx, id, reason, true)
 	})
 }
 
-func billingStatusIn(status model.BillingStatus, allowed []model.BillingStatus) bool {
-	for _, candidate := range allowed {
-		if status == candidate {
-			return true
-		}
-	}
-	return false
-}
-
-func releaseBillingReservationTx(tx *gorm.DB, id string, reason string, allowedStatuses []model.BillingStatus) error {
-	var order model.BillingOrder
-	if err := tx.First(&order, "id = ?", id).Error; err != nil {
+func releaseBillingReservationTx(tx *gorm.DB, id string, reason string, allowRunning bool) error {
+	if err := lockTeamForBilling(tx, id); err != nil {
 		return err
 	}
-	isAudio, err := billingOrderIsAudio(tx, order)
+	var order model.BillingOrder
+	if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&order, "id = ?", id).Error; err != nil {
+		return err
+	}
+	audio, err := billingOrderIsAudio(tx, order)
 	if err != nil {
 		return err
 	}
-	if !isAudio {
+	if !audio {
 		return errors.New("only audio billing reservations can be released")
 	}
 	if order.Status == model.BillingStatusReleased {
 		return nil
 	}
-	if !billingStatusIn(order.Status, allowedStatuses) {
+	if order.Status != model.BillingStatusReserved && !(allowRunning && order.Status == model.BillingStatusRunning) {
 		return ErrBillingStateConflict
 	}
-	amount := order.AmountMicrocredits
-	if amount <= 0 {
+	if order.AmountMicrocredits <= 0 {
 		return errors.New("invalid reserved billing amount")
 	}
-	now := time.Now()
-	// Claim the terminal transition before touching the account. The
-	// conditional update serializes concurrent release attempts on the same
-	// order; only the caller that changes reserved/running to released may
-	// return the reservation or write its ledger entry.
-	claimed := tx.Model(&model.BillingOrder{}).
-		Where("id = ? AND status IN ?", id, allowedStatuses).
-		Updates(map[string]any{
-			"status":                       model.BillingStatusReleased,
-			"error":                        reason,
-			"actual_amount_microcredits":   0,
-			"refunded_amount_microcredits": 0,
-			"refunded_at":                  nil,
-			"updated_at":                   now,
-		})
-	if claimed.Error != nil {
-		return claimed.Error
-	}
-	if claimed.RowsAffected != 1 {
-		var current model.BillingOrder
-		if err := tx.Select("status").First(&current, "id = ?", id).Error; err != nil {
-			return err
-		}
-		if current.Status == model.BillingStatusReleased {
-			return nil
-		}
-		return ErrBillingStateConflict
-	}
-	updated := tx.Model(&model.CreditAccount{}).
-		Where("user_id = ? AND reserved_microcredits >= ?", order.UserID, amount).
-		Updates(map[string]any{
-			"available_microcredits": gorm.Expr("available_microcredits + ?", amount),
-			"reserved_microcredits":  gorm.Expr("reserved_microcredits - ?", amount),
-			"version":                gorm.Expr("version + 1"),
-			"updated_at":             time.Now(),
-		})
-	if updated.Error != nil {
-		return updated.Error
-	}
-	if updated.RowsAffected != 1 {
-		return errors.New("reserved credit balance is inconsistent")
-	}
-	var account model.CreditAccount
-	if err := tx.First(&account, "user_id = ?", order.UserID).Error; err != nil {
+	// 锁定原订单并按状态认领；后续积分池或流水失败时整笔事务回滚。
+	if err := updateBillingOrderState(tx, order, map[string]any{
+		"status": model.BillingStatusReleased, "error": truncateRefundReason(reason, 1000),
+		"actual_amount_microcredits": 0, "refunded_amount_microcredits": 0, "refunded_at": nil, "updated_at": time.Now(),
+	}); err != nil {
 		return err
 	}
-	return tx.Create(&model.CreditLedgerEntry{
-		ID:                         newRepositoryID(),
-		UserID:                     order.UserID,
-		Type:                       model.CreditLedgerRelease,
-		AmountMicrocredits:         amount,
-		AvailableDeltaMicrocredits: amount,
-		ReservedDeltaMicrocredits:  -amount,
-		AvailableAfterMicrocredits: account.AvailableMicrocredits,
-		ReservedAfterMicrocredits:  account.ReservedMicrocredits,
-		BillingOrderID:             order.ID,
-		Model:                      order.Model,
-		ChannelID:                  order.ChannelID,
-		Scene:                      order.Scene,
-		Note:                       reason,
-	}).Error
+	account, released, err := refundReservedOrderPools(tx, order)
+	if err != nil {
+		return err
+	}
+	if err := tx.Create(&model.CreditLedgerEntry{
+		ID: newRepositoryID(), UserID: order.UserID,
+		AccountID: order.BillingAccountID, TeamID: order.TeamID, MembershipID: order.MembershipID,
+		Type: model.CreditLedgerRelease, AmountMicrocredits: released.total(),
+		AvailableDeltaMicrocredits: released.General, ReservedDeltaMicrocredits: -released.General,
+		AvailableAfterMicrocredits: account.AvailableMicrocredits, ReservedAfterMicrocredits: account.ReservedMicrocredits,
+		BillingOrderID: order.ID, Model: order.Model, ChannelID: order.ChannelID,
+		Scene: order.Scene, Note: truncateRefundReason(reason, 500),
+	}).Error; err != nil {
+		return err
+	}
+	return reclaimDepartedBillingAccount(tx, order)
 }
 
 func (r *Repository) SettleBillingOrder(id string, providerRequestID string) error {
 	return r.settleBillingOrder(id, providerRequestID, nil)
+}
+
+// Lock the task before its order, as in retry. Measurement happened outside
+// the transaction, so recheck the delivery, payment and object identities.
+func (r *Repository) SettleReviewedAudio(order *model.BillingOrder, task *model.Task, resource *model.Resource, durationMs int64, audit *model.AdminAuditEvent, note string) error {
+	return r.db.Transaction(func(tx *gorm.DB) error {
+		lock := clause.Locking{Strength: "UPDATE"}
+		var original model.Task
+		if err := tx.Clauses(lock).Where("id = ? AND user_id = ? AND billing_order_id = ? AND status = ? AND type = ? AND route_run = ? AND result_json = ?",
+			task.ID, task.UserID, order.ID, model.TaskStatusSucceeded, task.Type, task.RouteRun, task.ResultJSON).First(&original).Error; err != nil {
+			return err
+		}
+		var currentOrder model.BillingOrder
+		if err := tx.Clauses(lock).First(&currentOrder, "id = ?", order.ID).Error; err != nil {
+			return err
+		}
+		if currentOrder.Status != order.Status || !currentOrder.UpdatedAt.Equal(order.UpdatedAt) || currentOrder.TaskID != task.ID || currentOrder.UserID != task.UserID ||
+			currentOrder.BillingAccountID != order.BillingAccountID || currentOrder.TeamID != "" || currentOrder.MembershipID != "" || currentOrder.BillingMode != "per_second" || currentOrder.Capability != "audio" {
+			return ErrBillingStateConflict
+		}
+		var current model.Resource
+		if err := tx.Clauses(lock).First(&current, "id = ? AND user_id = ? AND status = ? AND kind = 'audio'", resource.ID, task.UserID, model.ResourceStatusReady).Error; err != nil {
+			return err
+		}
+		if current.Provider != resource.Provider || current.ObjectKey != resource.ObjectKey || current.StorageSettingID != resource.StorageSettingID || current.Endpoint != resource.Endpoint ||
+			current.Bucket != resource.Bucket || current.ETag != resource.ETag || current.Size != resource.Size || !current.UpdatedAt.Equal(resource.UpdatedAt) {
+			return ErrBillingStateConflict
+		}
+		var payer model.CreditAccount
+		if err := tx.Clauses(lock).First(&payer, "id = ? AND kind = ? AND user_id = ?", order.BillingAccountID, model.CreditAccountPersonal, task.UserID).Error; err != nil {
+			return err
+		}
+		repo := New(tx)
+		if err := repo.SettleBillingOrderWithAudioDuration(order.ID, order.ProviderRequestID, durationMs); err != nil {
+			return err
+		}
+		if err := repo.RecordBillingResolution(order.ID, audit.ActorUserID, note); err != nil {
+			return err
+		}
+		return repo.AppendAdminAudit(audit)
+	})
 }
 
 func (r *Repository) SettleBillingOrderWithAudioDuration(id string, providerRequestID string, durationMs int64) error {
@@ -391,10 +452,14 @@ func (r *Repository) settleBillingOrder(id string, providerRequestID string, aud
 	var observedUsage *BillingUsage
 	var observedUsageSource string
 	var observedActual int64
+	var observedUncappedActual int64
 	observedActualAvailable := false
-	err := r.db.Transaction(func(tx *gorm.DB) error {
+	err := r.db.Transaction(func(tx *gorm.DB) (settleErr error) {
+		if err := lockTeamForBilling(tx, id); err != nil {
+			return err
+		}
 		var order model.BillingOrder
-		if err := tx.First(&order, "id = ?", id).Error; err != nil {
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&order, "id = ?", id).Error; err != nil {
 			return err
 		}
 		if order.Status == model.BillingStatusSettled {
@@ -410,6 +475,19 @@ func (r *Repository) settleBillingOrder(id string, providerRequestID string, aud
 		}
 		if order.Status == model.BillingStatusReleased {
 			return ErrBillingStateConflict
+		}
+		defer func() {
+			if settleErr == nil {
+				settleErr = reclaimDepartedBillingAccount(tx, order)
+			}
+		}()
+		if order.CostBillingMode == imagebilling.Mode && order.CostPricing.Configured {
+			if _, err := imagebilling.Amount(order.CostPricing.ImagePricing, order.ImageUsage, 10_000); err != nil {
+				return err
+			}
+		}
+		if order.BillingMode == imagebilling.Mode {
+			return settleImageBillingOrder(tx, order, providerRequestID)
 		}
 		if order.BillingMode != "token" {
 			if err := validateBillingChargeLimit(order, order.AmountMicrocredits); err != nil {
@@ -427,64 +505,62 @@ func (r *Repository) settleBillingOrder(id string, providerRequestID string, aud
 			if reserved <= 0 {
 				reserved = order.AmountMicrocredits
 			}
-			actual, err := tokenUsageAmount(order, usage)
+			actual, priceRule, err := tokenUsageAmount(order, usage)
 			if err != nil {
 				return err
 			}
+			uncappedActual := actual
 			chargeCapped := billingChargeLimitApplies(order) && actual > order.ChargeLimitMicrocredits
 			if chargeCapped {
 				actual = order.ChargeLimitMicrocredits
 			}
 			observedActual = actual
+			observedUncappedActual = uncappedActual
 			observedActualAvailable = true
-			refund := max(reserved-actual, int64(0))
-			supplement := max(actual-reserved, int64(0))
-			updated := tx.Model(&model.CreditAccount{}).
-				Where("user_id = ? AND reserved_microcredits >= ?", order.UserID, reserved).
-				Updates(map[string]any{
-					"available_microcredits": gorm.Expr("available_microcredits + ?", refund-supplement),
-					"reserved_microcredits":  gorm.Expr("reserved_microcredits - ?", reserved),
-					"version":                gorm.Expr("version + 1"), "updated_at": time.Now(),
-				})
-			if updated.Error != nil {
-				return updated.Error
-			}
-			if updated.RowsAffected != 1 {
-				return errors.New("reserved credit balance is inconsistent")
-			}
-			var account model.CreditAccount
-			if err := tx.First(&account, "user_id = ?", order.UserID).Error; err != nil {
+			settlement, err := settleOrderPools(tx, order, reserved, actual, true, "reserved credit balance is inconsistent", "reserved credit balance is inconsistent")
+			if err != nil {
 				return err
 			}
+			account := settlement.Account
+			refund := settlement.TotalRefund
+			supplement := settlement.TotalSupplemnt
 			now := time.Now()
 			updates := map[string]any{"status": model.BillingStatusSettled, "settled_at": &now, "updated_at": now,
-				"actual_amount_microcredits": actual, "refunded_amount_microcredits": refund,
-				"input_tokens": usage.InputTokens, "output_tokens": usage.OutputTokens, "cached_tokens": usage.CachedTokens,
-				"usage_available": usageSource == billingUsageSourceProvider, "usage_source": usageSource}
+				"actual_amount_microcredits": actual, "uncapped_amount_microcredits": uncappedActual, "refunded_amount_microcredits": refund,
+				"image_actual_microcredits": settlement.Actual.Image, "video_actual_microcredits": settlement.Actual.Video,
+				"input_tokens": usage.InputTokens, "output_tokens": usage.OutputTokens, "cached_tokens": usage.CachedTokens, "cache_write_tokens": usage.CacheWriteTokens,
+				"usage_available": usageSource == billingUsageSourceProvider, "usage_source": usageSource, "token_price_rule": priceRule}
 			if providerRequestID != "" {
 				updates["provider_request_id"] = providerRequestID
 			}
-			if err := tx.Model(&order).Updates(updates).Error; err != nil {
+			if err := updateBillingOrderState(tx, order, updates); err != nil {
 				return err
 			}
 			consumeNote := ""
 			if chargeCapped {
-				consumeNote = "Token 实际用量超过 Agent 报价，已按本轮硬上限结算"
+				consumeNote = "Token 实际用量超过授权报价，已按本轮硬上限结算"
 			} else if supplement > 0 {
 				consumeNote = "Token 实际用量超过预授权，已补扣差额"
+			}
+			if priceRule > 0 {
+				ruleNote := fmt.Sprintf("按分时与上下文价格第 %d 条结算", priceRule)
+				if consumeNote != "" {
+					ruleNote += "；" + consumeNote
+				}
+				consumeNote = ruleNote
 			}
 			if usageSource == billingUsageSourceVideoFormula {
 				consumeNote = strings.TrimSpace("按提交时的视频 Token 公式快照结算；" + consumeNote)
 			}
-			if err := tx.Create(&model.CreditLedgerEntry{ID: newRepositoryID(), UserID: order.UserID, Type: model.CreditLedgerConsume,
-				AmountMicrocredits: -actual, AvailableDeltaMicrocredits: -supplement, ReservedDeltaMicrocredits: -reserved,
+			if err := tx.Create(&model.CreditLedgerEntry{ID: newRepositoryID(), UserID: order.UserID, AccountID: order.BillingAccountID, TeamID: order.TeamID, MembershipID: order.MembershipID, Type: model.CreditLedgerConsume,
+				AmountMicrocredits: -actual, AvailableDeltaMicrocredits: -settlement.Supplement.General, ReservedDeltaMicrocredits: -settlement.OrderReserved.General,
 				AvailableAfterMicrocredits: account.AvailableMicrocredits, ReservedAfterMicrocredits: account.ReservedMicrocredits,
-				BillingOrderID: order.ID, Model: order.Model, ChannelID: order.ChannelID, Scene: order.Scene, Note: consumeNote}).Error; err != nil {
+				BillingOrderID: order.ID, Model: order.Model, ChannelID: order.ChannelID, Scene: order.Scene, Note: joinLedgerNotes(consumeNote, referenceVideoLedgerNote(order))}).Error; err != nil {
 				return err
 			}
 			if refund > 0 {
-				if err := tx.Create(&model.CreditLedgerEntry{ID: newRepositoryID(), UserID: order.UserID, Type: model.CreditLedgerRefund,
-					AmountMicrocredits: refund, AvailableDeltaMicrocredits: refund,
+				if err := tx.Create(&model.CreditLedgerEntry{ID: newRepositoryID(), UserID: order.UserID, AccountID: order.BillingAccountID, TeamID: order.TeamID, MembershipID: order.MembershipID, Type: model.CreditLedgerRefund,
+					AmountMicrocredits: refund, AvailableDeltaMicrocredits: settlement.Refund.General,
 					AvailableAfterMicrocredits: account.AvailableMicrocredits, ReservedAfterMicrocredits: account.ReservedMicrocredits,
 					BillingOrderID: order.ID, Model: order.Model, ChannelID: order.ChannelID, Scene: order.Scene, Note: "Token 预授权差额退回"}).Error; err != nil {
 					return err
@@ -499,14 +575,15 @@ func (r *Repository) settleBillingOrder(id string, providerRequestID string, aud
 		// 视频处理任务（画质增强等）由调用方显式传入输出时长；
 		// 普通视频生成和音频生成均按创建时的报价一次扣定。
 		if order.BillingMode == "per_second" && order.Capability == "video" && audioDurationMs != nil {
-			mediaLabel := "音频"
-			if order.Capability == "video" {
-				mediaLabel = "视频"
-			}
-			if audioDurationMs == nil || *audioDurationMs <= 0 {
+			const mediaLabel = "视频"
+			if *audioDurationMs <= 0 {
 				return errors.New(mediaLabel + "实际时长不可用，无法按秒结算")
 			}
 			quantity = (*audioDurationMs + 999) / 1000
+			if order.ReferenceVideoBilled {
+				// 与预留一致：开启参考视频计费的按秒订单 = 输出秒数 + 后端实测的参考视频秒数。
+				quantity += (order.ReferenceVideoMillis + 999) / 1000
+			}
 			var err error
 			actual, err = audioBillingAmount(order.UnitPriceMicrocredits, quantity, order.MultiplierBasisPoints)
 			if err != nil {
@@ -519,51 +596,39 @@ func (r *Repository) settleBillingOrder(id string, providerRequestID string, aud
 			if reserved <= 0 {
 				reserved = order.AmountMicrocredits
 			}
-			refund = max(reserved-actual, int64(0))
-			supplement = max(actual-reserved, int64(0))
-			updated := tx.Model(&model.CreditAccount{}).
-				Where("user_id = ? AND reserved_microcredits >= ? AND available_microcredits >= ?", order.UserID, reserved, supplement).
-				Updates(map[string]any{
-					"available_microcredits": gorm.Expr("available_microcredits + ?", refund-supplement),
-					"reserved_microcredits":  gorm.Expr("reserved_microcredits - ?", reserved),
-					"version":                gorm.Expr("version + 1"),
-					"updated_at":             time.Now(),
-				})
-			if updated.Error != nil {
-				return updated.Error
-			}
-			if updated.RowsAffected != 1 {
-				return errors.New("预留积分不足以完成" + mediaLabel + "实际结算")
-			}
-			var account model.CreditAccount
-			if err := tx.First(&account, "user_id = ?", order.UserID).Error; err != nil {
+			settlement, err := settleOrderPools(tx, order, reserved, actual, false, "reserved credit balance is inconsistent", "预留积分不足以完成"+mediaLabel+"实际结算")
+			if err != nil {
 				return err
 			}
+			account := settlement.Account
+			refund = settlement.TotalRefund
+			supplement = settlement.TotalSupplemnt
 			now := time.Now()
 			costQuantity := order.CostQuantity
 			if order.CostBillingMode == "per_second" {
 				costQuantity = quantity
 			}
-			orderUpdates := map[string]any{"status": model.BillingStatusSettled, "quantity": quantity, "actual_amount_microcredits": actual, "refunded_amount_microcredits": refund, "cost_quantity": costQuantity, "settled_at": &now, "updated_at": now}
+			orderUpdates := map[string]any{"status": model.BillingStatusSettled, "quantity": quantity, "actual_amount_microcredits": actual, "uncapped_amount_microcredits": actual, "refunded_amount_microcredits": refund, "image_actual_microcredits": settlement.Actual.Image, "video_actual_microcredits": settlement.Actual.Video, "cost_quantity": costQuantity, "settled_at": &now, "updated_at": now}
 			if providerRequestID != "" {
 				orderUpdates["provider_request_id"] = providerRequestID
 			}
-			if err := tx.Model(&order).Updates(orderUpdates).Error; err != nil {
+			if err := updateBillingOrderState(tx, order, orderUpdates); err != nil {
 				return err
 			}
 			note := mediaLabel + "按实际输出时长结算"
 			if supplement > 0 {
 				note += "，已补扣差额"
 			}
-			if err := tx.Create(&model.CreditLedgerEntry{ID: newRepositoryID(), UserID: order.UserID, Type: model.CreditLedgerConsume,
-				AmountMicrocredits: -actual, AvailableDeltaMicrocredits: -supplement, ReservedDeltaMicrocredits: -reserved,
+			note = joinLedgerNotes(note, referenceVideoLedgerNote(order))
+			if err := tx.Create(&model.CreditLedgerEntry{ID: newRepositoryID(), UserID: order.UserID, AccountID: order.BillingAccountID, TeamID: order.TeamID, MembershipID: order.MembershipID, Type: model.CreditLedgerConsume,
+				AmountMicrocredits: -actual, AvailableDeltaMicrocredits: -settlement.Supplement.General, ReservedDeltaMicrocredits: -settlement.OrderReserved.General,
 				AvailableAfterMicrocredits: account.AvailableMicrocredits, ReservedAfterMicrocredits: account.ReservedMicrocredits,
 				BillingOrderID: order.ID, Model: order.Model, ChannelID: order.ChannelID, Scene: order.Scene, Note: note}).Error; err != nil {
 				return err
 			}
 			if refund > 0 {
-				if err := tx.Create(&model.CreditLedgerEntry{ID: newRepositoryID(), UserID: order.UserID, Type: model.CreditLedgerRefund,
-					AmountMicrocredits: refund, AvailableDeltaMicrocredits: refund,
+				if err := tx.Create(&model.CreditLedgerEntry{ID: newRepositoryID(), UserID: order.UserID, AccountID: order.BillingAccountID, TeamID: order.TeamID, MembershipID: order.MembershipID, Type: model.CreditLedgerRefund,
+					AmountMicrocredits: refund, AvailableDeltaMicrocredits: settlement.Refund.General,
 					AvailableAfterMicrocredits: account.AvailableMicrocredits, ReservedAfterMicrocredits: account.ReservedMicrocredits,
 					BillingOrderID: order.ID, Model: order.Model, ChannelID: order.ChannelID, Scene: order.Scene, Note: mediaLabel + "实际时长短于预授权，差额退回"}).Error; err != nil {
 					return err
@@ -571,60 +636,54 @@ func (r *Repository) settleBillingOrder(id string, providerRequestID string, aud
 			}
 			return nil
 		}
-		updated := tx.Model(&model.CreditAccount{}).
-			Where("user_id = ? AND reserved_microcredits >= ?", order.UserID, order.AmountMicrocredits).
-			Updates(map[string]any{
-				"reserved_microcredits": gorm.Expr("reserved_microcredits - ?", order.AmountMicrocredits),
-				"version":               gorm.Expr("version + 1"),
-				"updated_at":            time.Now(),
-			})
-		if updated.Error != nil {
-			return updated.Error
-		}
-		if updated.RowsAffected != 1 {
-			return errors.New("reserved credit balance is inconsistent")
-		}
-		var account model.CreditAccount
-		if err := tx.First(&account, "user_id = ?", order.UserID).Error; err != nil {
+		settlement, err := settleOrderPools(tx, order, order.AmountMicrocredits, order.AmountMicrocredits, false, "reserved credit balance is inconsistent", "reserved credit balance is inconsistent")
+		if err != nil {
+			if order.Capability == "audio" && errors.Is(err, errPoolReservedInconsistent) {
+				return ErrInsufficientCredits
+			}
 			return err
 		}
+		account := settlement.Account
 		now := time.Now()
-		orderUpdates := map[string]any{"status": model.BillingStatusSettled, "actual_amount_microcredits": order.AmountMicrocredits, "settled_at": &now, "updated_at": now}
+		orderUpdates := map[string]any{"status": model.BillingStatusSettled, "actual_amount_microcredits": order.AmountMicrocredits, "uncapped_amount_microcredits": order.AmountMicrocredits, "image_actual_microcredits": settlement.Actual.Image, "video_actual_microcredits": settlement.Actual.Video, "settled_at": &now, "updated_at": now}
 		if providerRequestID != "" {
 			orderUpdates["provider_request_id"] = providerRequestID
 		}
-		if err := tx.Model(&order).Updates(orderUpdates).Error; err != nil {
+		if err := updateBillingOrderState(tx, order, orderUpdates); err != nil {
 			return err
 		}
 		return tx.Create(&model.CreditLedgerEntry{
-			ID:                         newRepositoryID(),
-			UserID:                     order.UserID,
+			ID:        newRepositoryID(),
+			UserID:    order.UserID,
+			AccountID: order.BillingAccountID, TeamID: order.TeamID, MembershipID: order.MembershipID,
 			Type:                       model.CreditLedgerConsume,
 			AmountMicrocredits:         -order.AmountMicrocredits,
-			ReservedDeltaMicrocredits:  -order.AmountMicrocredits,
+			ReservedDeltaMicrocredits:  -settlement.OrderReserved.General,
 			AvailableAfterMicrocredits: account.AvailableMicrocredits,
 			ReservedAfterMicrocredits:  account.ReservedMicrocredits,
 			BillingOrderID:             order.ID,
 			Model:                      order.Model,
 			ChannelID:                  order.ChannelID,
 			Scene:                      order.Scene,
+			Note:                       referenceVideoLedgerNote(order),
 		}).Error
 	})
 	if err != nil && observedUsage != nil {
 		// 即使账户状态异常导致回滚，也保留结算依据并标明来源，供用户和管理员核对。
 		updates := map[string]any{
 			"input_tokens": observedUsage.InputTokens, "output_tokens": observedUsage.OutputTokens,
-			"cached_tokens": observedUsage.CachedTokens, "usage_available": observedUsageSource == billingUsageSourceProvider,
+			"cached_tokens": observedUsage.CachedTokens, "cache_write_tokens": observedUsage.CacheWriteTokens, "usage_available": observedUsageSource == billingUsageSourceProvider,
 			"usage_source": observedUsageSource, "updated_at": time.Now(),
 		}
 		if observedActualAvailable {
 			updates["actual_amount_microcredits"] = observedActual
+			updates["uncapped_amount_microcredits"] = observedUncappedActual
 		}
 		if providerRequestID != "" {
 			updates["provider_request_id"] = providerRequestID
 		}
 		usageErr := r.db.Model(&model.BillingOrder{}).
-			Where("id = ? AND status NOT IN ?", id, []model.BillingStatus{model.BillingStatusSettled, model.BillingStatusRefunded}).
+			Where("id = ? AND status NOT IN ?", id, []model.BillingStatus{model.BillingStatusSettled, model.BillingStatusRefunded, model.BillingStatusReleased}).
 			Updates(updates).Error
 		if usageErr != nil {
 			return errors.Join(err, usageErr)
@@ -657,8 +716,11 @@ func audioBillingAmount(unitPrice int64, quantity int64, multiplierBPS int64) (i
 // recovery requests idempotent.
 func (r *Repository) RestoreRefundedBillingOrder(id string, providerRequestID string) error {
 	return r.db.Transaction(func(tx *gorm.DB) error {
+		if err := lockSQLiteBillingWrite(tx); err != nil {
+			return err
+		}
 		var order model.BillingOrder
-		if err := tx.First(&order, "id = ?", id).Error; err != nil {
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&order, "id = ?", id).Error; err != nil {
 			return err
 		}
 		isAudio, err := billingOrderIsAudio(tx, order)
@@ -674,6 +736,9 @@ func (r *Repository) RestoreRefundedBillingOrder(id string, providerRequestID st
 		if order.Status != model.BillingStatusRefunded {
 			return ErrBillingStateConflict
 		}
+		if order.TeamID != "" {
+			return errors.New("团队订单已退款，恢复作品不能自动重新扣款，请人工核对")
+		}
 		if order.BillingMode != "token" {
 			if err := validateBillingChargeLimit(order, order.AmountMicrocredits); err != nil {
 				return err
@@ -682,7 +747,18 @@ func (r *Repository) RestoreRefundedBillingOrder(id string, providerRequestID st
 
 		actual := order.AmountMicrocredits
 		var usage *BillingUsage
+		if order.BillingMode == imagebilling.Mode {
+			var err error
+			actual, err = imagebilling.Amount(order.ImagePricing, order.ImageUsage, order.MultiplierBasisPoints)
+			if err != nil {
+				return err
+			}
+			if actual > order.AmountMicrocredits || billingChargeLimitApplies(order) && actual > order.ChargeLimitMicrocredits {
+				return errors.New("图片实际费用超过原授权上限，需人工核对")
+			}
+		}
 		var usageSource string
+		priceRule := 0
 		if order.BillingMode == "token" {
 			if zeroPricedTokenOrder(order) {
 				actual = 0
@@ -692,12 +768,13 @@ func (r *Repository) RestoreRefundedBillingOrder(id string, providerRequestID st
 				if err != nil {
 					return err
 				}
-				actual, err = tokenUsageAmount(order, usage)
+				actual, priceRule, err = tokenUsageAmount(order, usage)
 				if err != nil {
 					return err
 				}
 			}
 		}
+		uncappedActual := actual
 		chargeCapped := billingChargeLimitApplies(order) && actual > order.ChargeLimitMicrocredits
 		if chargeCapped {
 			actual = order.ChargeLimitMicrocredits
@@ -706,29 +783,18 @@ func (r *Repository) RestoreRefundedBillingOrder(id string, providerRequestID st
 			return errors.New("invalid restored billing amount")
 		}
 
-		updated := tx.Model(&model.CreditAccount{}).
-			Where("user_id = ?", order.UserID).
-			Updates(map[string]any{
-				"available_microcredits": gorm.Expr("available_microcredits - ?", actual),
-				"version":                gorm.Expr("version + 1"),
-				"updated_at":             time.Now(),
-			})
-		if updated.Error != nil {
-			return updated.Error
-		}
-		if updated.RowsAffected != 1 {
-			return errors.New("credit account does not exist")
-		}
-
-		var account model.CreditAccount
-		if err := tx.First(&account, "user_id = ?", order.UserID).Error; err != nil {
+		account, taken, err := chargeRestoredOrderPools(tx, order, actual)
+		if err != nil {
 			return err
 		}
 		now := time.Now()
 		orderUpdates := map[string]any{
 			"status":                       model.BillingStatusSettled,
 			"actual_amount_microcredits":   actual,
+			"uncapped_amount_microcredits": uncappedActual,
 			"refunded_amount_microcredits": max(order.AmountMicrocredits-actual, int64(0)),
+			"image_actual_microcredits":    taken.Image,
+			"video_actual_microcredits":    taken.Video,
 			"refunded_at":                  nil,
 			"settled_at":                   &now,
 			"error":                        "",
@@ -741,8 +807,10 @@ func (r *Repository) RestoreRefundedBillingOrder(id string, providerRequestID st
 			orderUpdates["input_tokens"] = usage.InputTokens
 			orderUpdates["output_tokens"] = usage.OutputTokens
 			orderUpdates["cached_tokens"] = usage.CachedTokens
+			orderUpdates["cache_write_tokens"] = usage.CacheWriteTokens
 			orderUpdates["usage_available"] = usageSource == billingUsageSourceProvider
 			orderUpdates["usage_source"] = usageSource
+			orderUpdates["token_price_rule"] = priceRule
 		}
 		orderUpdate := tx.Model(&model.BillingOrder{}).
 			Where("id = ? AND status = ?", order.ID, model.BillingStatusRefunded).
@@ -766,7 +834,7 @@ func (r *Repository) RestoreRefundedBillingOrder(id string, providerRequestID st
 			UserID:                     order.UserID,
 			Type:                       model.CreditLedgerConsume,
 			AmountMicrocredits:         -actual,
-			AvailableDeltaMicrocredits: -actual,
+			AvailableDeltaMicrocredits: -taken.General,
 			AvailableAfterMicrocredits: account.AvailableMicrocredits,
 			ReservedAfterMicrocredits:  account.ReservedMicrocredits,
 			BillingOrderID:             order.ID,
@@ -779,10 +847,24 @@ func (r *Repository) RestoreRefundedBillingOrder(id string, providerRequestID st
 }
 
 func zeroPricedTokenOrder(order model.BillingOrder) bool {
-	return order.BillingMode == "token" &&
-		order.InputTokenPriceMicrocredits == 0 &&
-		order.OutputTokenPriceMicrocredits == 0 &&
-		order.CachedTokenPriceMicrocredits == 0
+	if order.BillingMode != "token" ||
+		order.InputTokenPriceMicrocredits != 0 ||
+		order.OutputTokenPriceMicrocredits != 0 ||
+		order.CachedTokenPriceMicrocredits != 0 ||
+		order.CacheWriteTokenPriceMicrocredits != 0 {
+		return false
+	}
+	// 基础价为 0 但分时规则有价时仍需读取 usage 结算；快照损坏交给结算路径报错。
+	rules, err := order.BillingTokenPriceRules()
+	if err != nil {
+		return false
+	}
+	for _, rule := range rules {
+		if rule.Input != 0 || rule.Output != 0 || rule.Cached != 0 || rule.CacheWrite != 0 {
+			return false
+		}
+	}
+	return true
 }
 
 // audioTaskInputJSON keeps the no-refund rule safe for older tasks that only
@@ -817,95 +899,166 @@ func billingOrderIsAudio(tx *gorm.DB, order model.BillingOrder) (bool, error) {
 		}
 		return false, err
 	}
+	return audioTaskForBilling(task), nil
+}
+
+func audioTaskForBilling(task model.Task) bool {
 	return strings.EqualFold(strings.TrimSpace(task.WorkbenchKind), model.WorkbenchKindAudio) ||
-		strings.Contains(strings.ToLower(task.Type), "audio") ||
-		audioTaskInputJSON(task.InputJSON), nil
+		strings.Contains(strings.ToLower(task.Type), "audio") || audioTaskInputJSON(task.InputJSON)
 }
 
 func (r *Repository) RefundBillingOrder(id string, errorText string) error {
 	return r.db.Transaction(func(tx *gorm.DB) error {
+		if err := lockTeamForBilling(tx, id); err != nil {
+			return err
+		}
 		var order model.BillingOrder
-		if err := tx.First(&order, "id = ?", id).Error; err != nil {
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&order, "id = ?", id).Error; err != nil {
 			return err
 		}
-		isAudio, err := billingOrderIsAudio(tx, order)
-		if err != nil {
-			return err
-		}
-		if isAudio {
-			return errors.New("audio billing orders cannot be refunded")
-		}
-		if order.Status == model.BillingStatusRefunded {
-			return nil
-		}
-		if order.Status == model.BillingStatusSettled {
-			return errors.New("settled billing order requires a manual refund")
-		}
-		updated := tx.Model(&model.CreditAccount{}).
-			Where("user_id = ? AND reserved_microcredits >= ?", order.UserID, order.AmountMicrocredits).
-			Updates(map[string]any{
-				"available_microcredits": gorm.Expr("available_microcredits + ?", order.AmountMicrocredits),
-				"reserved_microcredits":  gorm.Expr("reserved_microcredits - ?", order.AmountMicrocredits),
-				"version":                gorm.Expr("version + 1"),
-				"updated_at":             time.Now(),
-			})
-		if updated.Error != nil {
-			return updated.Error
-		}
-		if updated.RowsAffected != 1 {
-			return errors.New("reserved credit balance is inconsistent")
-		}
-		var account model.CreditAccount
-		if err := tx.First(&account, "user_id = ?", order.UserID).Error; err != nil {
-			return err
-		}
-		now := time.Now()
-		updates := map[string]any{"status": model.BillingStatusRefunded, "error": errorText, "refunded_amount_microcredits": order.AmountMicrocredits, "refunded_at": &now, "updated_at": now}
-		if err := tx.Model(&order).Updates(updates).Error; err != nil {
-			return err
-		}
-		return tx.Create(&model.CreditLedgerEntry{
-			ID:                         newRepositoryID(),
-			UserID:                     order.UserID,
-			Type:                       model.CreditLedgerRefund,
-			AmountMicrocredits:         order.AmountMicrocredits,
-			AvailableDeltaMicrocredits: order.AmountMicrocredits,
-			ReservedDeltaMicrocredits:  -order.AmountMicrocredits,
-			AvailableAfterMicrocredits: account.AvailableMicrocredits,
-			ReservedAfterMicrocredits:  account.ReservedMicrocredits,
-			BillingOrderID:             order.ID,
-			Model:                      order.Model,
-			ChannelID:                  order.ChannelID,
-			Scene:                      order.Scene,
-			Note:                       errorText,
-		}).Error
+		return refundBillingOrder(tx, order, errorText)
 	})
 }
 
-func tokenUsageAmount(order model.BillingOrder, usage *BillingUsage) (int64, error) {
-	if usage == nil {
-		return 0, ErrBillingUsageUnavailable
+// AutoRefundBillingOrder 重新检查候选，避免扫描后任务重试或作品落库仍被自动退款。
+// 锁顺序与任务写路径保持一致：任务、订单、账户。退款及处理记录一起提交。
+func (r *Repository) AutoRefundBillingOrder(id string, note string) (bool, error) {
+	refunded := false
+	err := r.db.Transaction(func(tx *gorm.DB) error {
+		var candidate model.BillingOrder
+		if err := tx.Select("id", "task_id").First(&candidate, "id = ?", id).Error; err != nil {
+			return err
+		}
+		if candidate.TaskID != "" {
+			var task model.Task
+			err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Select("id").First(&task, "id = ?", candidate.TaskID).Error
+			if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+				return err
+			}
+		}
+		var order model.BillingOrder
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&order, "id = ?", id).Error; err != nil {
+			return err
+		}
+		var count int64
+		if err := autoRefundableBillingQuery(tx).Where("billing_orders.id = ?", id).Count(&count).Error; err != nil {
+			return err
+		}
+		if count == 0 {
+			return nil
+		}
+		if err := refundBillingOrder(tx, order, note); err != nil {
+			return err
+		}
+		if err := New(tx).RecordBillingResolution(id, "", note); err != nil {
+			return err
+		}
+		refunded = true
+		return nil
+	})
+	return refunded && err == nil, err
+}
+
+// updateBillingOrderState 是账务事务的最后一道状态栅栏；冲突必须回滚账户和流水。
+func updateBillingOrderState(tx *gorm.DB, order model.BillingOrder, updates map[string]any) error {
+	result := tx.Model(&model.BillingOrder{}).Where("id = ? AND status = ?", order.ID, order.Status).Updates(updates)
+	if result.Error != nil {
+		return result.Error
 	}
-	if usage.InputTokens < 0 || usage.OutputTokens < 0 || usage.CachedTokens < 0 {
-		return 0, errors.New("invalid token usage amount")
+	if result.RowsAffected != 1 {
+		return ErrBillingStateConflict
+	}
+	return nil
+}
+
+func refundBillingOrder(tx *gorm.DB, order model.BillingOrder, errorText string) error {
+	// 手工退款、扫描和重试共用这道栅栏，不能绕开音频预授权的独立释放路径。
+	if order.Status == model.BillingStatusReleased {
+		return ErrBillingStateConflict
+	}
+	audio, err := billingOrderIsAudio(tx, order)
+	if err != nil {
+		return err
+	}
+	if audio {
+		return errors.New("audio billing orders cannot be refunded")
+	}
+	if order.Status == model.BillingStatusRefunded {
+		return nil
+	}
+	if order.Status == model.BillingStatusSettled {
+		return errors.New("settled billing order requires a manual refund")
+	}
+	account, released, err := refundReservedOrderPools(tx, order)
+	if err != nil {
+		return err
+	}
+	now := time.Now()
+	refundTotal := released.total()
+	updates := map[string]any{"status": model.BillingStatusRefunded, "error": truncateRefundReason(errorText, 1000), "refunded_amount_microcredits": refundTotal, "refunded_at": &now, "updated_at": now}
+	if err := updateBillingOrderState(tx, order, updates); err != nil {
+		return err
+	}
+	if err := tx.Create(&model.CreditLedgerEntry{
+		ID:        newRepositoryID(),
+		UserID:    order.UserID,
+		AccountID: order.BillingAccountID, TeamID: order.TeamID, MembershipID: order.MembershipID,
+		Type:                       model.CreditLedgerRefund,
+		AmountMicrocredits:         refundTotal,
+		AvailableDeltaMicrocredits: released.General,
+		ReservedDeltaMicrocredits:  -released.General,
+		AvailableAfterMicrocredits: account.AvailableMicrocredits,
+		ReservedAfterMicrocredits:  account.ReservedMicrocredits,
+		BillingOrderID:             order.ID,
+		Model:                      order.Model,
+		ChannelID:                  order.ChannelID,
+		Scene:                      order.Scene,
+		Note:                       truncateRefundReason(errorText, 500),
+	}).Error; err != nil {
+		return err
+	}
+	return reclaimDepartedBillingAccount(tx, order)
+}
+
+func truncateRefundReason(reason string, limit int) string {
+	if utf8.RuneCountInString(reason) <= limit {
+		return reason
+	}
+	// The truncation suffix is part of the database column limit.
+	return kernel.TruncateRunes(reason, limit-len("..."))
+}
+
+// tokenUsageAmount 返回实际费用与命中的分时规则序号（0 表示基础价）。上下文档位按 usage.InputTokens
+// 判定，它包含缓存命中与缓存写入，与上游计费口径的“输入上下文”一致。
+func tokenUsageAmount(order model.BillingOrder, usage *BillingUsage) (int64, int, error) {
+	if usage == nil {
+		return 0, 0, ErrBillingUsageUnavailable
+	}
+	if usage.InputTokens < 0 || usage.OutputTokens < 0 || usage.CachedTokens < 0 || usage.CacheWriteTokens < 0 {
+		return 0, 0, errors.New("invalid token usage amount")
 	}
 	if order.Capability == "video" && usage.OutputTokens <= 0 {
-		return 0, ErrBillingUsageUnavailable
+		return 0, 0, ErrBillingUsageUnavailable
+	}
+	prices, rule, err := order.TokenPrices(usage.InputTokens)
+	if err != nil {
+		return 0, 0, err
 	}
 	terms := []kernel.TokenBillingTerm{
-		{Tokens: usage.OutputTokens, PriceMicrocredits: order.OutputTokenPriceMicrocredits},
+		{Tokens: usage.OutputTokens, PriceMicrocredits: prices.Output},
 	}
 	// 视频 Token 总用量已由供应商 completion_tokens 表达，不再叠加文本输入和缓存费用。
 	if order.Capability != "video" {
-		input := max(usage.InputTokens-usage.CachedTokens, 0)
+		input := max(usage.InputTokens-usage.CachedTokens-usage.CacheWriteTokens, 0)
 		terms = append(terms,
-			kernel.TokenBillingTerm{Tokens: input, PriceMicrocredits: order.InputTokenPriceMicrocredits},
-			kernel.TokenBillingTerm{Tokens: usage.CachedTokens, PriceMicrocredits: order.CachedTokenPriceMicrocredits},
+			kernel.TokenBillingTerm{Tokens: input, PriceMicrocredits: prices.Input},
+			kernel.TokenBillingTerm{Tokens: usage.CachedTokens, PriceMicrocredits: prices.Cached},
+			kernel.TokenBillingTerm{Tokens: usage.CacheWriteTokens, PriceMicrocredits: prices.CacheWrite},
 		)
 	}
 	amount, err := kernel.TokenBillingAmount(order.MultiplierBasisPoints, terms...)
 	if err != nil {
-		return 0, errors.New("invalid token usage amount")
+		return 0, 0, errors.New("invalid token usage amount")
 	}
-	return amount, nil
+	return amount, rule, nil
 }

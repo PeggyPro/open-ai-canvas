@@ -29,6 +29,7 @@ func (s *Service) createRouteAttempt(task *model.Task, routed *RoutedModel, atte
 		return nil, err
 	}
 	attempt := &model.RouteAttempt{ID: id, TaskID: task.ID, RouteRun: task.RouteRun, AttemptNumber: attemptNumber, LogicalModelID: routed.LogicalModel.ID, LogicalModelRevisionID: routed.Revision.ID, RouteID: routed.Route.ID, ChannelModelID: channelModel.ID, ChannelID: channelModel.ChannelID, Status: "selected", DispatchState: "not_sent", StartedAt: time.Now()}
+	attempt.ProtocolBindingJSON = task.ProtocolBindingJSON
 	if err := s.repo.CreateRouteAttempt(attempt); err != nil {
 		return nil, err
 	}
@@ -86,6 +87,9 @@ func (s *Service) beginTaskRouteAttempt(task *model.Task) (*model.RouteAttempt, 
 	}
 	routed, routeErr := s.routedModelForTaskSelection(task)
 	if routeErr != nil {
+		if task.ProtocolBindingJSON != "" {
+			return nil, routeErr
+		}
 		return s.switchTaskToNextRoute(task, attempts)
 	}
 	return s.createRouteAttempt(task, routed, len(attempts)+1)
@@ -144,6 +148,9 @@ func (s *Service) routedModelForTaskSelection(task *model.Task) (*RoutedModel, e
 	if revision.LogicalModelID != logicalModel.ID {
 		return nil, errors.New("任务前台模型版本不一致")
 	}
+	if task.ProtocolBindingJSON != "" {
+		return &RoutedModel{LogicalModel: *logicalModel, Revision: *revision, Route: *route, ChannelModel: *channelModel}, nil
+	}
 	productSpec, err := DecodeCapabilitySpec(revision.CapabilitySpecJSON)
 	if err != nil {
 		return nil, err
@@ -175,6 +182,9 @@ func (s *Service) switchTaskToNextRoute(task *model.Task, attempts []model.Route
 	var input map[string]any
 	if err := json.Unmarshal([]byte(decrypted), &input); err != nil {
 		return nil, BadAuthRequest("任务输入格式无效，无法恢复模型服务")
+	}
+	if metadata, _ := input["metadata"].(map[string]any); metadataString(metadata, "videoDraftProviderTaskId") != "" {
+		return nil, ModelRouteUnavailable("原样片的渠道暂不可用，请稍后重试")
 	}
 	logicalModel, err := s.repo.LogicalModel(task.LogicalModelID)
 	if err != nil {
@@ -243,7 +253,11 @@ func (s *Service) switchTaskToNextRoute(task *model.Task, attempts []model.Route
 	for _, attempt := range attempts {
 		tried[attempt.RouteID] = true
 	}
-	access, err := s.userGroupAccess(task.UserID)
+	actorID, err := s.taskModelActor(task)
+	if err != nil {
+		return nil, err
+	}
+	access, err := s.userGroupAccess(actorID)
 	if err != nil {
 		return nil, err
 	}
@@ -261,6 +275,10 @@ func (s *Service) switchTaskToNextRoute(task *model.Task, attempts []model.Route
 	}
 	routed := &RoutedModel{LogicalModel: *logicalModel, Revision: *revision, Route: selected.Route, ChannelModel: selected.ChannelModel, CapabilitySpec: selected.CapabilitySpec, PriceTier: priceTier, Defaults: defaults, Intent: intent}
 	nextInput := applyRoutedProviderSelection(input, routed)
+	binding, err := s.captureTaskProtocolBinding(nextInput, &selected.ChannelModel)
+	if err != nil {
+		return nil, err
+	}
 	if err := s.ValidateTaskCapability(nextInput); err != nil {
 		return nil, err
 	}
@@ -279,7 +297,12 @@ func (s *Service) switchTaskToNextRoute(task *model.Task, attempts []model.Route
 			capability = capabilityFromTaskType(task.Type)
 		}
 		priceTierID, _ := config["priceTierId"].(string)
-		replacement, err = s.newBillingOrderWithPriceTier(task.UserID, task.ID, "route-switch:"+task.ID+":"+selected.Route.ID, selected.ChannelModel.ChannelID, selected.ChannelModel.ModelKey, capability, firstNonEmpty(strings.TrimSpace(task.Operation), task.Type), requestedBillingQuantity(capability, config), estimateTaskBillingTokens(nextInput, capability), strings.TrimSpace(priceTierID), intent)
+		// 换线路仍属于同一次任务：分时 Token 规则沿用原订单创建时的时段。
+		current, loadErr := s.repo.BillingOrder(task.BillingOrderID)
+		if loadErr != nil {
+			return nil, loadErr
+		}
+		replacement, err = s.newBillingOrderWithPriceTierAt(current.CreatedAt, actorID, task.ID, "route-switch:"+task.ID+":"+selected.Route.ID, selected.ChannelModel.ChannelID, selected.ChannelModel.ModelKey, capability, firstNonEmpty(strings.TrimSpace(task.Operation), task.Type), requestedBillingQuantity(capability, config), s.estimateTaskBilling(actorID, nextInput, capability), strings.TrimSpace(priceTierID), intent)
 		if err != nil {
 			return nil, err
 		}
@@ -294,7 +317,7 @@ func (s *Service) switchTaskToNextRoute(task *model.Task, attempts []model.Route
 		capability := selected.ChannelModel.Capability
 		snapshotCreditCost(&costOrder, channelModelPriceTierForIntent(selected.ChannelModel, intent, selected.CapabilitySpec), requestedBillingQuantity(capability, config), estimateTaskBillingTokens(nextInput, capability))
 	}
-	if err := s.repo.SwitchTaskLogicalRoute(task.ID, previousRouteID, selected.Route.ID, string(encoded), task.BillingOrderID, selected.ChannelModel.ChannelID, selected.ChannelModel.ID, replacement, costOrder.BillingCostSnapshot); err != nil {
+	if err := s.repo.SwitchTaskLogicalRoute(task.ID, previousRouteID, selected.Route.ID, string(encoded), task.BillingOrderID, selected.ChannelModel.ChannelID, selected.ChannelModel.ID, replacement, costOrder.BillingCostSnapshot, binding); err != nil {
 		if errors.Is(err, repository.ErrInsufficientCredits) {
 			return nil, BadAuthRequest("模型服务价格发生变化，当前积分余额不足")
 		}
@@ -304,6 +327,7 @@ func (s *Service) switchTaskToNextRoute(task *model.Task, attempts []model.Route
 		return nil, err
 	}
 	task.RouteID = selected.Route.ID
+	task.ProtocolBindingJSON = binding
 	task.ChannelModelID = selected.ChannelModel.ID
 	task.InputJSON = string(encoded)
 	task.ProviderRequestID = ""
@@ -325,6 +349,9 @@ func (s *Service) nextRouteAttemptAfterFailure(task *model.Task, attempt *model.
 	return s.switchTaskToNextRoute(task, attempts)
 }
 
+// 上游 Retry-After 不可信，封禁渠道必须封顶，避免一次 429 让整个渠道长时间停用。
+const maxRouteHealthBlockDuration = 5 * time.Minute
+
 func (s *Service) blockLogicalRouteForFailure(attempt *model.RouteAttempt, taskErr error) {
 	if attempt == nil {
 		return
@@ -339,7 +366,7 @@ func (s *Service) blockLogicalRouteForFailure(attempt *model.RouteAttempt, taskE
 		key, duration = "channel:"+attempt.ChannelID, 30*time.Second
 		var upstream providerHTTPError
 		if errors.As(taskErr, &upstream) && upstream.RetryAfter > 0 {
-			duration = upstream.RetryAfter
+			duration = min(upstream.RetryAfter, maxRouteHealthBlockDuration)
 		}
 	}
 	if key == "" || duration <= 0 {
@@ -351,7 +378,7 @@ func (s *Service) blockLogicalRouteForFailure(attempt *model.RouteAttempt, taskE
 	s.routeHealthBlocked[key] = until
 	s.routeHealthMu.Unlock()
 	if s.coordinator != nil && s.coordinator.HasRedis() {
-		ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+		ctx, cancel := context.WithTimeout(context.Background(), routeHealthRedisTimeout)
 		defer cancel()
 		if err := s.coordinator.BlockRoute(ctx, key, until); err != nil {
 			log.Printf("logical route distributed health update failed key=%s: %v", key, err)
@@ -364,6 +391,8 @@ func (s *Service) prepareLogicalTaskRetry(task *model.Task, input map[string]any
 		return nil
 	}
 	intent := ModelRequestIntentFromTaskInput(input, task.Type, task.Operation)
+	metadata, _ := input["metadata"].(map[string]any)
+	requiredRouteID := metadataString(metadata, "videoDraftRouteId")
 	logicalModel, err := s.repo.LogicalModel(task.LogicalModelID)
 	if err != nil {
 		return err
@@ -377,12 +406,26 @@ func (s *Service) prepareLogicalTaskRetry(task *model.Task, input map[string]any
 		if access, err = s.userGroupAccess(task.UserID); err != nil {
 			return err
 		}
-		routed, err = s.ResolveLogicalModel(access, task.LogicalModelID, intent)
+		routed, err = s.resolveLogicalModel(access, task.LogicalModelID, intent, requiredRouteID)
 	}
 	if err != nil {
 		return err
 	}
 	input = applyRoutedProviderSelection(input, routed)
+	previousBinding := task.ProtocolBindingJSON
+	task.ProtocolBindingJSON, err = s.captureTaskProtocolBinding(input, &routed.ChannelModel)
+	if err != nil {
+		return err
+	}
+	if requiredRouteID != "" {
+		original, err := decodeTaskProtocolBinding(previousBinding)
+		if err != nil {
+			return err
+		}
+		if err := requireSameVideoDraftBinding(original, task.ProtocolBindingJSON); err != nil {
+			return err
+		}
+	}
 	if err := s.ValidateTaskCapability(input); err != nil {
 		return err
 	}

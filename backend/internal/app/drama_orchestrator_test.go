@@ -11,7 +11,9 @@ import (
 
 	"gorm.io/gorm"
 	"yingce/backend/internal/model"
+	"yingce/backend/internal/platform"
 	"yingce/backend/internal/production"
+	"yingce/backend/internal/protocol"
 )
 
 // fakeDramaModels uses a persisted capability contract; only upstream execution is replaced.
@@ -26,7 +28,6 @@ type fakeDramaBackend struct {
 	db       *gorm.DB
 	seq      atomic.Int64
 	byKind   map[string]int
-	renders  []renderProject
 	requests []CreateTaskRequest
 	fail     func(req CreateTaskRequest) bool
 }
@@ -46,9 +47,13 @@ func (f *fakeDramaBackend) resourceSized(userID, kind, mime string, width, heigh
 // submit 立即生成一条已成功的任务，并按任务类型给出与真实执行器同构的结果。
 func (f *fakeDramaBackend) submit(userID string, req CreateTaskRequest, timeline *renderProject) (*model.Task, error) {
 	if f.fail != nil && f.fail(req) {
-		return nil, fmt.Errorf("上游拒绝")
+		return nil, BadAuthRequest("上游拒绝")
 	}
-	task := &model.Task{ID: fmt.Sprintf("tsk-%d", f.seq.Add(1)), UserID: userID, Type: req.Type, Status: model.TaskStatusSucceeded, Prompt: req.Prompt}
+	input, err := json.Marshal(req.Input)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	task := &model.Task{ID: fmt.Sprintf("tsk-%d", f.seq.Add(1)), UserID: userID, ProjectID: req.ProjectID, InputJSON: string(input), Type: req.Type, Operation: req.Operation, Status: model.TaskStatusSucceeded, Prompt: req.Prompt}
 	f.requests = append(f.requests, req)
 	var result any
 	switch req.Type {
@@ -58,6 +63,9 @@ func (f *fakeDramaBackend) submit(userID string, req CreateTaskRequest, timeline
 			system, _ = config["systemPrompt"].(string)
 		}
 		switch {
+		case strings.Contains(system, "尚未写清外貌的新角色"):
+			f.byKind["cast_extract"]++
+			result = map[string]any{"mode": "text", "text": `{"characters":[],"props":[],"scenes":[]}`}
 		case strings.Contains(system, "作品圣经"):
 			f.byKind["bible"]++
 			result = map[string]any{"mode": "text", "text": `{"logline":"退婚少年逆袭","visualRules":"冷色调","characters":[{"name":"萧炎","aliases":["炎儿"],"appearance":"黑发少年"},{"name":"纳兰嫣然","appearance":"白衣少女"}],"props":[{"name":"退婚书","appearance":"烫金红纸卷轴"}],"scenes":[{"name":"萧家大厅","appearance":"古朴大厅"}]}`}
@@ -85,9 +93,7 @@ func (f *fakeDramaBackend) submit(userID string, req CreateTaskRequest, timeline
 		f.byKind["video"]++
 		result = map[string]any{"mode": "video", "video": map[string]any{"resourceId": f.resource(userID, "video", "video/mp4")}}
 	case model.TaskTypeTimelineRender:
-		f.byKind["render"]++
-		f.renders = append(f.renders, *timeline)
-		result = timelineRenderResult{ResourceID: f.resource(userID, "video", "video/mp4"), DurationMs: timeline.DurationMs, SubtitleSRT: buildRenderSubtitleSRT(*timeline)}
+		f.t.Fatal("short drama must never dispatch server-side composition")
 	}
 	raw, _ := json.Marshal(result)
 	task.ResultJSON = string(raw)
@@ -100,10 +106,16 @@ func (f *fakeDramaBackend) submit(userID string, req CreateTaskRequest, timeline
 func newDramaTestService(t *testing.T) (*Service, *fakeDramaBackend) {
 	t.Helper()
 	svc, db := newTimelineTaskTestService(t)
+	svc.coordinator = platform.NewCoordinatorWithRedis(nil, t.Name())
 	fake := &fakeDramaBackend{t: t, db: db, byKind: map[string]int{}}
 	svc.dramaTaskHook = fake.submit
-	svc.dramaTailFrameHook = func(userID, resourceID string) (string, error) {
+	svc.dramaTailFrameHook = func(userID, resourceID string, _ int64) (string, error) {
 		return fake.resource(userID, "image", "image/png"), nil
+	}
+	// 尾帧抽取在生产里走后台 worker；测试同步执行，固定轮数的调度断言不受 goroutine 时序影响。
+	svc.dramaBackgroundRunner = func(fn func()) bool {
+		fn()
+		return true
 	}
 	video := dramaVideoFixture()
 	raw, _ := json.Marshal(&ModelCapabilityConfig{Version: 1, Video: &video})
@@ -176,6 +188,7 @@ func createTestDramaWithMedia(t *testing.T, svc *Service, review string, media s
 	settings.EpisodeSeconds = 60
 	// 剧情段固定 5 秒：夹具剧本的两个镜头（3 秒、6 秒）各成一段，覆盖段间首帧衔接。
 	settings.Storyboard.SegmentMode, settings.Storyboard.SegmentSeconds = production.SegmentFixed, 5
+	settings.VideoContinuity = DramaContinuityTailFrame
 	summary, err := svc.CreateDrama("usr-drama", CreateDramaRequest{Name: "斗破", Start: true, Settings: settings, Chapters: []DramaChapterInput{
 		{Title: "第一章 陨落的天才", Text: "萧炎……"}, {Title: "第二章 退婚", Text: "纳兰嫣然……"}, {Title: "第三章 药老", Text: "戒指……"},
 	}})
@@ -217,16 +230,23 @@ func TestDramaPipelineRunsNovelToFinalCutWithSampleGate(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(summary.Episodes) != 2 || summary.Episodes[0].Stage != model.DramaEpisodeDone || summary.Episodes[1].Stage != model.DramaEpisodeReview {
+	if len(summary.Episodes) != 2 || summary.Episodes[0].Stage != model.DramaEpisodeRender || summary.Episodes[1].Stage != model.DramaEpisodeReview || summary.Workflow.PrimaryAction.Action != DramaNextActionEditFinal {
 		t.Fatalf("sample must finish before remaining episodes: %+v", summary.Episodes)
 	}
 	if fake.byKind["video"] != 2 {
 		t.Fatalf("one video per sample segment: %v", fake.byKind)
 	}
-	if _, err := svc.ApproveDramaEpisode("someone", project, summary.Episodes[0].ID); err == nil {
+	if _, err := svc.ApproveDramaEpisode("someone", project, summary.Episodes[0].ID, ApproveDramaEpisodeRequest{}); err == nil {
 		t.Fatal("ownership")
 	}
-	if _, err := svc.ApproveDramaEpisode("usr-drama", project, summary.Episodes[0].ID); err != nil {
+	if _, err := svc.ApproveDramaEpisode("usr-drama", project, summary.Episodes[1].ID, ApproveDramaEpisodeRequest{}); err == nil {
+		t.Fatal("a different episode cannot approve the sample")
+	}
+	if _, err := svc.ApproveDramaEpisode("usr-drama", project, summary.Episodes[0].ID, ApproveDramaEpisodeRequest{}); err == nil {
+		t.Fatal("sample approval requires a published local final")
+	}
+	saveTestDramaFinal(t, svc, fake, project, summary.Episodes[0])
+	if _, err := svc.ApproveDramaEpisode("usr-drama", project, summary.Episodes[0].ID, ApproveDramaEpisodeRequest{}); err != nil {
 		t.Fatal(err)
 	}
 	runDramaTicks(t, svc, project, 24)
@@ -234,18 +254,13 @@ func TestDramaPipelineRunsNovelToFinalCutWithSampleGate(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if summary.Production.Status != model.DramaStatusCompleted || fake.byKind["video"] != 4 || fake.byKind["render"] != 2 {
-		t.Fatalf("pipeline not finished: %+v %v", summary, fake.byKind)
+	if summary.Episodes[1].Stage != model.DramaEpisodeRender || fake.byKind["video"] != 4 {
+		t.Fatalf("waiting for second local final: %+v %v", summary, fake.byKind)
 	}
-	for _, timeline := range fake.renders {
-		if len(timeline.Clips) != 2 || len(timeline.Tracks) != 1 || timeline.Tracks[0].Muted {
-			t.Fatalf("must concatenate segment videos with original audio: %+v", timeline)
-		}
-		for _, clip := range timeline.Clips {
-			if clip.Kind != "video" || clip.Volume != 1 || clip.DirectMedia == nil {
-				t.Fatalf("invalid clip: %+v", clip)
-			}
-		}
+	saveTestDramaFinal(t, svc, fake, project, summary.Episodes[1])
+	runDramaTicks(t, svc, project, 1)
+	if final, err := svc.DramaSummary("usr-drama", project); err != nil || final.Production.Status != model.DramaStatusCompleted {
+		t.Fatalf("saved both finals: %+v %v", final, err)
 	}
 	requests := []CreateTaskRequest{}
 	for _, req := range fake.requests {
@@ -296,7 +311,7 @@ func TestDramaManualMediaWaitsForRelease(t *testing.T) {
 	}
 	runDramaTicks(t, svc, project, 24)
 	summary, _ = svc.DramaSummary("usr-drama", project)
-	if summary.Episodes[0].Stage != "done" || !summary.Episodes[1].AwaitingMedia || fake.byKind["video"] != 2 {
+	if summary.Episodes[0].Stage != "render" || !summary.Episodes[1].AwaitingMedia || fake.byKind["video"] != 2 {
 		t.Fatalf("only released episode should run: %+v %v", summary.Episodes, fake.byKind)
 	}
 	if _, err := svc.ReleaseDramaMedia("usr-drama", project, ReleaseDramaMediaRequest{Target: "bogus"}); err == nil {
@@ -312,13 +327,60 @@ func TestDramaEveryEpisodeRequiresPromptApproval(t *testing.T) {
 	if fake.byKind["video"] != 0 {
 		t.Fatal("review must gate videos")
 	}
-	if _, err := svc.ApproveDramaEpisode("usr-drama", project, summary.Episodes[0].ID); err != nil {
+	if _, err := svc.ApproveDramaEpisode("usr-drama", project, summary.Episodes[0].ID, ApproveDramaEpisodeRequest{}); err != nil {
 		t.Fatal(err)
 	}
 	runDramaTicks(t, svc, project, 20)
 	summary, _ = svc.DramaSummary("usr-drama", project)
-	if summary.Episodes[0].Stage != "done" || summary.Episodes[1].Stage != "review" {
+	if summary.Episodes[0].Stage != "render" || summary.Episodes[1].Stage != "review" {
 		t.Fatalf("approval is per episode: %+v", summary.Episodes)
+	}
+}
+
+// 每集确认模式下，逐段点「生成视频」只生成这一段，不能顺带确认整集把其余段一起排队。
+func TestDramaEveryEpisodeSingleSegmentDoesNotApproveEpisode(t *testing.T) {
+	svc, fake := newDramaTestService(t)
+	project := createTestDrama(t, svc, DramaReviewEvery).Project.ID
+	runDramaTicks(t, svc, project, 20)
+	summary, _ := svc.DramaSummary("usr-drama", project)
+	episode := summary.Episodes[0].ID
+	if summary.Episodes[0].Stage != "review" || fake.byKind["video"] != 0 {
+		t.Fatalf("episode must wait for review before any video: %+v %v", summary.Episodes[0], fake.byKind)
+	}
+	if _, err := svc.GenerateDramaSegments("usr-drama", project, episode, GenerateDramaSegmentsRequest{Segments: []int{0}}); err != nil {
+		t.Fatal(err)
+	}
+	runDramaTicks(t, svc, project, 20)
+	summary, _ = svc.DramaSummary("usr-drama", project)
+	if fake.byKind["video"] != 1 {
+		t.Fatalf("single-segment generation must submit only that segment, videos=%d", fake.byKind["video"])
+	}
+	if summary.Episodes[0].Approved || summary.Episodes[0].Stage != "review" {
+		t.Fatalf("single-segment generation must not approve the episode: %+v", summary.Episodes[0])
+	}
+	rows, err := svc.repo.DramaSegments(episode)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) < 2 || mediaBusyStatus(rows[1].VideoStatus) || rows[1].VideoResourceID != "" {
+		t.Fatalf("other segments must stay ungenerated: %+v", rows)
+	}
+	if _, err := svc.ApproveDramaEpisode("usr-drama", project, episode, ApproveDramaEpisodeRequest{}); err != nil {
+		t.Fatal(err)
+	}
+	runDramaTicks(t, svc, project, 20)
+	summary, _ = svc.DramaSummary("usr-drama", project)
+	if summary.Episodes[0].Stage != "render" || fake.byKind["video"] != 2 {
+		t.Fatalf("approving the episode must generate the rest: %+v %v", summary.Episodes[0], fake.byKind)
+	}
+	// 已确认的集重做最后一段：只生成这一段并重新成片，不需要再次确认。
+	if _, err := svc.GenerateDramaSegments("usr-drama", project, episode, GenerateDramaSegmentsRequest{Segments: []int{rows[1].SegmentIndex}}); err != nil {
+		t.Fatal(err)
+	}
+	runDramaTicks(t, svc, project, 20)
+	summary, _ = svc.DramaSummary("usr-drama", project)
+	if !summary.Episodes[0].Approved || summary.Episodes[0].Stage != "render" || fake.byKind["video"] != 3 {
+		t.Fatalf("regenerating a segment must keep approval and allow local export: %+v %v", summary.Episodes[0], fake.byKind)
 	}
 }
 
@@ -341,19 +403,19 @@ func TestDramaFailedSegmentSurfacesAndRetries(t *testing.T) {
 		t.Fatalf("failed video must block render, no black placeholder: %+v %v", summary.Inbox, fake.byKind)
 	}
 	fake.fail = nil
-	if _, err := svc.RetryFailedDrama("usr-drama", project); err != nil {
+	if _, err := svc.RetryFailedDrama("usr-drama", project, "all"); err != nil {
 		t.Fatal(err)
 	}
 	runDramaTicks(t, svc, project, 24)
 	summary, _ = svc.DramaSummary("usr-drama", project)
-	if summary.Production.Status != "completed" {
+	if summary.Workflow.PrimaryAction.Action != DramaNextActionEditFinal {
 		t.Fatalf("retry did not finish: %+v", summary)
 	}
 }
 
 func TestDramaTailFailureRetriesPaidOutputWithoutNewGeneration(t *testing.T) {
 	svc, fake := newDramaTestService(t)
-	svc.dramaTailFrameHook = func(string, string) (string, error) { return "", fmt.Errorf("tail failed") }
+	svc.dramaTailFrameHook = func(string, string, int64) (string, error) { return "", fmt.Errorf("tail failed") }
 	project := createTestDrama(t, svc, DramaReviewAuto).Project.ID
 	runDramaTicks(t, svc, project, 20)
 	if fake.byKind["video"] != 2 || fake.byKind["render"] != 0 {
@@ -364,12 +426,14 @@ func TestDramaTailFailureRetriesPaidOutputWithoutNewGeneration(t *testing.T) {
 	if segs[0].VideoResourceID == "" || segs[0].VideoStatus != "failed" {
 		t.Fatalf("paid output must be retained: %+v", segs)
 	}
-	svc.dramaTailFrameHook = func(userID, id string) (string, error) { return fake.resource(userID, "image", "image/png"), nil }
-	if _, err := svc.RetryFailedDrama("usr-drama", project); err != nil {
+	svc.dramaTailFrameHook = func(userID, id string, _ int64) (string, error) {
+		return fake.resource(userID, "image", "image/png"), nil
+	}
+	if _, err := svc.RetryFailedDrama("usr-drama", project, "videos"); err != nil {
 		t.Fatal(err)
 	}
 	runDramaTicks(t, svc, project, 24)
-	if fake.byKind["video"] != 4 || fake.byKind["render"] != 2 {
+	if fake.byKind["video"] != 4 {
 		t.Fatalf("only successors should buy videos after retry: %v", fake.byKind)
 	}
 	var takes int64
@@ -433,6 +497,49 @@ func TestDramaVideoScreenFollowsCapabilityContract(t *testing.T) {
 	}
 }
 
+func TestDramaVideoResolutionKeyMatchesCaseAndAliases(t *testing.T) {
+	for _, pair := range [][2]string{{"720P", "720p"}, {"480P", "480p"}, {"1080P", "1080p"}, {"4K", "2160p"}, {"2K", "1440p"}} {
+		if left, right := dramaVideoResolutionKey(pair[0]), dramaVideoResolutionKey(pair[1]); left != right {
+			t.Fatalf("%s and %s must share a resolution key: %q != %q", pair[0], pair[1], left, right)
+		}
+	}
+	if dramaVideoResolutionKey("720p") == dramaVideoResolutionKey("768p") {
+		t.Fatal("720p and 768p must remain different tiers")
+	}
+}
+
+func TestDramaEffectiveResolutionFallsBackToModelDefault(t *testing.T) {
+	profile := dramaVideoProfile{video: &VideoCapabilityConfig{Ratios: []string{"9:16"}, Resolutions: []string{"480p", "720p", "1080p"}}}
+	if got := profile.effectiveResolution("720P"); got != "720P" {
+		t.Fatalf("a supported uppercase resolution must be kept: %q", got)
+	}
+	if got := profile.effectiveResolution("768p"); got != "" {
+		t.Fatalf("an unsupported resolution must fall back to the model default: %q", got)
+	}
+	if got := profile.effectiveResolution(""); got != "" {
+		t.Fatalf("an empty resolution already means the model default: %q", got)
+	}
+	fixed := dramaVideoProfile{video: &VideoCapabilityConfig{Resolutions: []string{"768p横", "768p竖"}, FixedScreenSpec: &VideoScreenSpecConfig{}}}
+	if got := fixed.effectiveResolution("768p"); got != "768p" {
+		t.Fatalf("a fixed-screen model must match by tier: %q", got)
+	}
+	if got := fixed.effectiveResolution("1080p"); got != "" {
+		t.Fatalf("a fixed-screen model without the tier must fall back: %q", got)
+	}
+}
+
+func TestDramaVideoDefaultSelectionIgnoresResolution(t *testing.T) {
+	settings := DramaSettings{Settings: production.Settings{AspectRatio: "9:16"}, VideoResolution: "768p"}
+	option := DramaModelOption{Capability: "video", VideoRatios: []string{"9:16"}, TailFrameChain: true, VideoResolutions: []string{"720p"}}
+	if !dramaVideoOptionFits(option, settings) {
+		t.Fatal("an old resolution must not block a model that fits the aspect and continuity")
+	}
+	option.VideoRatios = []string{"16:9"}
+	if dramaVideoOptionFits(option, settings) {
+		t.Fatal("an unsupported aspect must still block the model")
+	}
+}
+
 func TestDramaSegmentVideoUsesResolutionLabelAndSilentModel(t *testing.T) {
 	svc, fake := newDramaTestService(t)
 	video := dramaVideoFixture()
@@ -442,7 +549,12 @@ func TestDramaSegmentVideoUsesResolutionLabelAndSilentModel(t *testing.T) {
 	video.FixedScreenSpec = &VideoScreenSpecConfig{Ratios: []string{}, Resolutions: []string{"768p横", "768p竖"}, DefaultResolution: "768p横"}
 	video.GenerateAudio = VideoBooleanConfig{}
 	setDramaVideoCapability(t, svc, fake, video)
-	project := createTestDrama(t, svc, DramaReviewAuto).Project.ID
+	summary := createTestDrama(t, svc, DramaReviewAuto)
+	project, settings := summary.Project.ID, summary.Production.Settings
+	settings.StyleName, settings.StylePrompt = "纸本水墨", strings.Repeat("淡墨晕开，纸纹清晰。", 10)
+	if _, err := svc.UpdateDramaSettings("usr-drama", project, UpdateDramaSettingsRequest{Settings: &settings}); err != nil {
+		t.Fatal(err)
+	}
 	runDramaTicks(t, svc, project, 24)
 	requests := dramaVideoRequests(fake)
 	if len(requests) == 0 {
@@ -453,6 +565,25 @@ func TestDramaSegmentVideoUsesResolutionLabelAndSilentModel(t *testing.T) {
 		if config["vquality"] != "768p竖" || config["size"] != nil || config["videoGenerateAudio"] != "false" {
 			t.Fatalf("a vertical work must pick the vertical label and turn audio off: %+v", config)
 		}
+	}
+	sawNewScene := false
+	for _, req := range fake.requests {
+		rules, draft, ok := strings.Cut(req.Prompt, "【本段素材稿】\n")
+		if req.Type != "canvas_text" || !ok {
+			continue
+		}
+		if !strings.Contains(draft, "｜纸本水墨｜静音画面｜") || !strings.Contains(draft, "画风："+settings.StylePrompt) || !strings.Contains(draft, "静音出片") || strings.Contains(draft, "对白由视频模型生成") {
+			t.Fatalf("writer did not receive the work style and the video model's audio mode: %s", draft)
+		}
+		if strings.Contains(draft, "少年在后山握紧拳头") {
+			sawNewScene = true
+			if strings.Contains(rules, "【上一段末镜的文字记录】") || !strings.Contains(draft, "第1段尾帧作首帧") {
+				t.Fatal("new location must use its own shot while retaining the requested first-frame chain")
+			}
+		}
+	}
+	if !sawNewScene {
+		t.Fatal("expected a writer request for the mountain scene")
 	}
 }
 
@@ -488,7 +619,7 @@ func TestDramaRefusesVideoModelWithoutWorkRatio(t *testing.T) {
 
 func TestDramaVideoOptionsReportRatiosAndAudio(t *testing.T) {
 	svc, _ := newDramaTestService(t)
-	option := svc.dramaModelOption(fakeDramaModels.Video, "video", "视频", "")
+	option := svc.dramaModelOption(fakeDramaModels.Video, "video", "")
 	if !slices.Equal(option.VideoRatios, []string{"9:16", "16:9"}) || option.GenerateAudio == nil || !*option.GenerateAudio || !option.TailFrameChain {
 		t.Fatalf("video options must expose ratios and audio: %+v", option)
 	}
@@ -501,5 +632,275 @@ func TestDramaVideoOptionsReportRatiosAndAudio(t *testing.T) {
 	vertical.VideoContinuity = DramaContinuityParallel
 	if picked, ok := preferredDramaOption([]DramaModelOption{wide, parallelOnly}, vertical); !ok || picked.Choice.ChannelID != "vertical" {
 		t.Fatalf("a parallel vertical work must pick the vertical model: %+v %v", picked, ok)
+	}
+}
+
+func saveTestDramaFinal(t *testing.T, svc *Service, fake *fakeDramaBackend, project string, row DramaEpisodeRow) model.DramaEpisode {
+	t.Helper()
+	id := fake.resource("usr-drama", "video", "video/mp4")
+	if err := fake.db.Model(&model.Resource{}).Where("id = ?", id).Update("duration_ms", 9200).Error; err != nil {
+		t.Fatal(err)
+	}
+	saved, err := svc.SaveDramaFinal("usr-drama", project, row.ID, SaveDramaFinalRequest{ResourceID: id, Revision: &row.Revision})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return saved
+}
+
+func TestDramaLocalFinalOwnershipRevisionAndHistory(t *testing.T) {
+	svc, fake := newDramaTestService(t)
+	project := createTestDrama(t, svc, DramaReviewAuto).Project.ID
+	runDramaTicks(t, svc, project, 40)
+	summary, err := svc.DramaSummary("usr-drama", project)
+	if err != nil {
+		t.Fatal(err)
+	}
+	episodeID := summary.Episodes[0].ID
+	row := summary.Episodes[0]
+	if row.Stage != model.DramaEpisodeRender || row.FinalResourceID != "" {
+		t.Fatalf("should wait without a final: %+v", row)
+	}
+	if _, err := svc.SetDramaRunning("usr-drama", project, false); err != nil {
+		t.Fatal(err)
+	}
+	before := len(fake.requests)
+	for _, kind := range []string{model.DramaJobCompose, model.DramaJobRender} {
+		if err := svc.repo.CreateDramaJobs([]model.DramaJob{{ID: newID(), ProjectID: project, EpisodeID: episodeID, Kind: kind, Status: model.DramaJobQueued}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	runDramaTicks(t, svc, project, 1)
+	if jobs, err := svc.repo.DramaJobsByStatus(project, model.DramaJobCanceled); err != nil || len(jobs) != 2 {
+		t.Fatalf("legacy queue: %+v %v", jobs, err)
+	}
+	first := saveTestDramaFinal(t, svc, fake, project, row)
+	if again, err := svc.SaveDramaFinal("usr-drama", project, episodeID, SaveDramaFinalRequest{ResourceID: first.FinalResourceID, Revision: &row.Revision}); err != nil || again.Revision != first.Revision {
+		t.Fatal("retry after a lost publication response", err)
+	}
+	for _, req := range []SaveDramaFinalRequest{
+		{ResourceID: "different", Revision: &row.Revision},
+		{ResourceID: first.FinalResourceID},
+		{ResourceID: fake.resource("usr-drama", "image", "image/png"), Revision: &first.Revision},
+		{ResourceID: fake.resource("other", "video", "video/mp4"), Revision: &first.Revision},
+	} {
+		if _, err := svc.SaveDramaFinal("usr-drama", project, episodeID, req); err == nil {
+			t.Fatalf("accepted invalid publication: %+v", req)
+		}
+	}
+	if _, err := svc.SaveDramaFinal("other", project, episodeID, SaveDramaFinalRequest{ResourceID: first.FinalResourceID, Revision: &first.Revision}); err == nil {
+		t.Fatal("project ownership")
+	}
+	row.Revision = first.Revision
+	second := saveTestDramaFinal(t, svc, fake, project, row)
+	takes, err := svc.repo.DramaTakes(project, episodeID, "final", 10)
+	if err != nil || len(takes) != 2 || takes[0].ResourceID != second.FinalResourceID || takes[1].ResourceID != first.FinalResourceID || second.Stage != model.DramaEpisodeDone || second.DurationMs != 9200 {
+		t.Fatalf("local final history: %+v %+v %v", takes, second, err)
+	}
+	if production, err := svc.repo.DramaProduction(project); err != nil || production.Status != model.DramaStatusPaused || len(fake.requests) != before {
+		t.Fatal("publication changed production or generated media", err)
+	}
+}
+
+func TestDramaManualMediaRecoveryKeepsOriginalOrder(t *testing.T) {
+	for _, mode := range []string{"image", "video"} {
+		t.Run(mode, func(t *testing.T) {
+			svc, fake := newDramaTestService(t)
+			svc.dataDir = t.TempDir()
+			project := createTestDrama(t, svc, DramaReviewAuto).Project
+			run := dramaRun{s: svc, project: &project, production: &model.DramaProduction{ProjectID: project.ID}}
+			job := model.DramaJob{ID: newID(), ProjectID: project.ID, Status: model.DramaJobRunning, TaskID: newID(), PayloadJSON: encodeDramaRevision(1)}
+			scope, counter := "videos", "segments"
+			var slot any
+			if mode == "image" {
+				scope, counter = "images", "casts"
+				job.Kind, job.CastID = model.DramaJobCastImage, newID()
+				slot = &model.DramaCast{ProjectID: project.ID, ID: job.CastID, Revision: 1, ImageStatus: model.DramaMediaRunning}
+			} else {
+				job.Kind, job.ShotID, job.EpisodeID = model.DramaJobSegmentVideo, newID(), newID()
+				slot = &model.DramaSegment{ProjectID: project.ID, ID: job.ShotID, EpisodeID: job.EpisodeID, Revision: 1, VideoStatus: model.DramaMediaRunning}
+			}
+			input, err := json.Marshal(map[string]any{"metadata": run.metadata(&job)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			checkpoint := mediaCheckpoint{Mode: mode, StartedAt: time.Now(), Items: []mediaCheckpointItem{{Reference: protocol.MediaReference{URL: "https://example.invalid/output"}}}}
+			encoded, err := json.Marshal(checkpoint)
+			if err != nil {
+				t.Fatal(err)
+			}
+			secret, err := svc.encryptSettingSecret(string(encoded))
+			if err != nil {
+				t.Fatal(err)
+			}
+			bill := model.BillingOrder{ID: newID(), UserID: project.UserID, TaskID: job.TaskID, IdempotencyKey: job.TaskID, Status: model.BillingStatusSettled, AmountMicrocredits: 10}
+			task := model.Task{ID: job.TaskID, ProjectID: project.ID, UserID: project.UserID, Type: "canvas_" + mode, Status: model.TaskStatusFailed, InputJSON: string(input), BillingOrderID: bill.ID, MediaRecoveryJSON: secret, Error: "原作品下载被拒绝"}
+			recordTaskDiagnostic(&task, "result_persistence", "result_persistence_failed", "accepted", "recover_result", nil)
+			older := job
+			older.ID, older.Status, older.CreatedAt, older.TaskID = newID(), model.DramaJobFailed, time.Now().Add(-time.Hour), "superseded"
+			for _, row := range []any{slot, &older, &job, &task, &bill} {
+				if err := fake.db.Create(row).Error; err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := run.syncRunningJob(&job); err != nil || job.Status != model.DramaJobFailed {
+				t.Fatalf("terminal download should wait for explicit retry: %s %v", job.Status, err)
+			}
+			if err := run.recoverFailedJobMedia(&job); err != nil || job.Status != model.DramaJobFailed {
+				t.Fatalf("automatic recovery revived terminal download: %s %v", job.Status, err)
+			}
+			for _, invalid := range []string{"refund", "revision", "association"} {
+				switch invalid {
+				case "refund":
+					err = fake.db.Model(&bill).Update("status", model.BillingStatusRefunded).Error
+				case "revision":
+					err = fake.db.Model(&job).Update("payload_json", encodeDramaRevision(0)).Error
+				case "association":
+					err = fake.db.Model(&task).Update("input_json", "{}").Error
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := svc.RetryFailedDrama(project.UserID, project.ID, scope); err == nil {
+					t.Fatalf("accepted invalid %s", invalid)
+				}
+				saved, err := svc.repo.Task(task.ID)
+				if err != nil || saved.Status != model.TaskStatusFailed || saved.MediaRecoveryJSON != secret {
+					t.Fatalf("invalid %s consumed manual recovery: %v", invalid, err)
+				}
+				if err := fake.db.Model(&bill).Update("status", model.BillingStatusSettled).Error; err != nil {
+					t.Fatal(err)
+				}
+				if err := fake.db.Model(&job).Update("payload_json", encodeDramaRevision(1)).Error; err != nil {
+					t.Fatal(err)
+				}
+				if err := fake.db.Model(&task).Update("input_json", string(input)).Error; err != nil {
+					t.Fatal(err)
+				}
+			}
+			for _, want := range []int{1, 0} {
+				result, err := svc.RetryFailedDrama(project.UserID, project.ID, scope)
+				if err != nil || result[counter] != want {
+					t.Fatalf("retry %s = %v, %v, want %d", mode, result, err, want)
+				}
+			}
+			saved, err := svc.repo.Task(task.ID)
+			if err != nil || saved.Status != model.TaskStatusQueued || saved.BillingOrderID != bill.ID {
+				t.Fatalf("original order not queued: %v", err)
+			}
+			recovery, err := svc.decodeMediaCheckpoint(saved)
+			if err != nil || recovery.ManualAttempts != 1 || recovery.Attempts != len(mediaRecoveryDelays) {
+				t.Fatalf("manual save budget lost: %v", err)
+			}
+			current, err := svc.repo.DramaJob(project.ID, job.ID)
+			if err != nil || current.TaskID != task.ID || current.Status != model.DramaJobRunning || fake.byKind[mode] != 0 {
+				t.Fatalf("job detached from paid result: %+v, %v", current, err)
+			}
+			mime := "video/mp4"
+			if mode == "image" {
+				mime = "image/png"
+			}
+			resourceID := fake.resourceSized(project.UserID, mode, mime, 1920, 1080)
+			if err := fake.db.Model(&task).Updates(map[string]any{"status": model.TaskStatusSucceeded, "result_json": `{"storageKey":"resource:` + resourceID + `"}`, "media_recovery_json": ""}).Error; err != nil {
+				t.Fatal(err)
+			}
+			if err := run.syncRunningJob(current); err != nil || current.Status != model.DramaJobSucceeded {
+				t.Fatalf("recovered result was not applied: %+v, %v", current, err)
+			}
+			if mode == "image" {
+				cast, err := svc.repo.DramaCast(project.ID, job.CastID)
+				if err != nil || cast.ImageStatus != model.DramaMediaReady || cast.ImageResourceID != resourceID {
+					t.Fatalf("recovered image: %+v, %v", cast, err)
+				}
+			} else {
+				segment, err := svc.repo.DramaSegment(project.ID, job.ShotID)
+				if err != nil || segment.VideoStatus != model.DramaMediaReady || segment.VideoResourceID != resourceID {
+					t.Fatalf("recovered video: %+v, %v", segment, err)
+				}
+			}
+		})
+	}
+}
+
+func TestDramaPausedKeepsRecoverableCastImageJob(t *testing.T) {
+	svc, fake := newDramaTestService(t)
+	svc.dataDir = t.TempDir()
+	settings := DramaSettings{ReviewMode: DramaReviewAuto, MediaMode: DramaMediaAuto, Concurrency: 16, Models: fakeDramaModels, EpisodeMode: DramaEpisodeModeChapter, ChaptersPerEpisode: 1}
+	settings.EpisodeSeconds = 60
+	summary, err := svc.CreateDrama("usr-drama", CreateDramaRequest{Name: "暂停仍下载", Start: true, Settings: settings, Chapters: []DramaChapterInput{{Title: "第一章", Text: "萧炎……"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	project := summary.Project.ID
+	runDramaTicks(t, svc, project, 12)
+	casts, err := svc.repo.DramaCasts(project)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var castID string
+	for _, cast := range casts {
+		if cast.Kind == "prop" || (cast.Kind == "character" && cast.ParentID == "") {
+			castID = cast.ID
+			break
+		}
+	}
+	if castID == "" {
+		t.Fatal("no cast")
+	}
+	checkpoint := mediaCheckpoint{Mode: "image", Items: []mediaCheckpointItem{{Reference: protocol.MediaReference{URL: "https://example.invalid/a.png"}}}, StartedAt: time.Now()}
+	encoded, err := json.Marshal(checkpoint)
+	if err != nil {
+		t.Fatal(err)
+	}
+	secret, err := svc.encryptSettingSecret(string(encoded))
+	if err != nil {
+		t.Fatal(err)
+	}
+	task := model.Task{ID: newID(), UserID: "usr-drama", ProjectID: project, Type: "canvas_image", Status: model.TaskStatusFailed, Error: "作品已生成，但保存未完成：下载结果失败", MediaRecoveryJSON: secret, MediaStage: "download", CreatedAt: time.Now(), UpdatedAt: time.Now()}
+	job := model.DramaJob{ID: newID(), ProjectID: project, Kind: model.DramaJobCastImage, CastID: castID, TaskID: task.ID, Status: model.DramaJobRunning, Label: "参考图：测试", CreatedAt: time.Now(), UpdatedAt: time.Now()}
+	run := dramaRun{project: &summary.Project}
+	input, err := json.Marshal(map[string]any{"metadata": run.metadata(&job)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	task.InputJSON = string(input)
+	if err := fake.db.Create(&task).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := fake.db.Create(&job).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.repo.UpdateDramaProduction(project, map[string]any{"status": model.DramaStatusPaused}); err != nil {
+		t.Fatal(err)
+	}
+	productions, err := svc.repo.RunningDramaProductions(20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, item := range productions {
+		if item.ProjectID == project {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatal("paused production with running cast-image job must still be scheduled")
+	}
+	if err := svc.tickDrama(&model.DramaProduction{ProjectID: project}); err != nil {
+		t.Fatal(err)
+	}
+	var saved model.DramaJob
+	if err := fake.db.First(&saved, "id = ?", job.ID).Error; err != nil {
+		t.Fatal(err)
+	}
+	if saved.Status != model.DramaJobRunning {
+		t.Fatalf("recoverable download failure must keep drama job running while paused, got %s err=%q", saved.Status, saved.Error)
+	}
+	var savedTask model.Task
+	if err := fake.db.First(&savedTask, "id = ?", task.ID).Error; err != nil {
+		t.Fatal(err)
+	}
+	if savedTask.Status != model.TaskStatusQueued {
+		t.Fatalf("paused sync must requeue media recovery, got %s", savedTask.Status)
 	}
 }

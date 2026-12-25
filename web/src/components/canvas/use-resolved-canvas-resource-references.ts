@@ -4,6 +4,7 @@ import type { CanvasResourceReference } from "@/lib/canvas/canvas-resource-refer
 import { loadCanvasDrawingPreview } from "@/lib/canvas/canvas-drawing-storage";
 import { getResourceAccess, resolveResourceAccessURL, resourceIdFromStorageKey } from "@/services/api/resources";
 import { resolveImageUrl } from "@/services/image-storage";
+import { translate } from "@/i18n";
 
 type ResolvedPreview = {
     identity: string;
@@ -43,27 +44,30 @@ export function reportResourcePreviewFailure(url: string) {
     if (refreshed) previewFailureListeners.forEach((listener) => listener());
 }
 
-export function useResolvedCanvasResourceReferences(references: CanvasResourceReference[], options?: { projectId?: string }) {
+export function useResolvedCanvasResourceReferences(references: CanvasResourceReference[], options?: { projectId?: string; resolvePreviews?: boolean }) {
     const projectId = options?.projectId;
+    const resolvePreviews = options?.resolvePreviews ?? true;
     const [refreshEpoch, setRefreshEpoch] = useState(0);
     useEffect(() => {
+        if (!resolvePreviews) return;
         const listener = () => setRefreshEpoch((value) => value + 1);
         previewFailureListeners.add(listener);
         return () => {
             previewFailureListeners.delete(listener);
         };
-    }, []);
+    }, [resolvePreviews]);
     const requests = useMemo(
-        () => references.flatMap((reference) => {
-            const identity = previewIdentity(reference, projectId);
-            return identity ? [{ reference, identity }] : [];
-        }),
+        () =>
+            references.flatMap((reference) => {
+                const identity = previewIdentity(reference, projectId);
+                return identity ? [{ reference, identity }] : [];
+            }),
         [projectId, references],
     );
     const [resolvedById, setResolvedById] = useState<Record<string, ResolvedPreview>>({});
 
     useEffect(() => {
-        if (!requests.length) return;
+        if (!resolvePreviews || !requests.length) return;
         let cancelled = false;
         void Promise.all(
             requests.map(async ({ reference, identity }) => ({
@@ -87,15 +91,18 @@ export function useResolvedCanvasResourceReferences(references: CanvasResourceRe
         return () => {
             cancelled = true;
         };
-    }, [projectId, requests, refreshEpoch]);
+    }, [projectId, requests, refreshEpoch, resolvePreviews]);
 
     return useMemo(
-        () => references.map((reference) => {
-            const identity = previewIdentity(reference, projectId);
-            const resolved = identity ? resolvedById[reference.id] : undefined;
-            return resolved?.identity === identity && resolved.url !== reference.previewUrl ? { ...reference, previewUrl: resolved.url } : reference;
-        }),
-        [projectId, references, resolvedById],
+        () =>
+            !resolvePreviews
+                ? references
+                : references.map((reference) => {
+                      const identity = previewIdentity(reference, projectId);
+                      const resolved = identity ? resolvedById[reference.id] : undefined;
+                      return resolved?.identity === identity && resolved.url !== reference.previewUrl ? { ...reference, previewUrl: resolved.url } : reference;
+                  }),
+        [projectId, references, resolvePreviews, resolvedById],
     );
 }
 
@@ -147,7 +154,7 @@ function resolveReferencePreview(reference: CanvasResourceReference, identity: s
 function blobToDataUrl(blob: Blob) {
     return new Promise<string>((resolve, reject) => {
         const reader = new FileReader();
-        reader.onerror = () => reject(reader.error || new Error("读取绘图预览失败"));
+        reader.onerror = () => reject(reader.error || new Error(translate("canvasC.resourceRefs.drawingPreviewReadFailed")));
         reader.onload = () => resolve(typeof reader.result === "string" ? reader.result : "");
         reader.readAsDataURL(blob);
     });

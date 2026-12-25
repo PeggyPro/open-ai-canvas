@@ -8,7 +8,7 @@ import (
 )
 
 // 短剧作品花费一律按计费订单当前状态计算（见 repository.DramaBillingTotals）：
-// 已结算记实收、已退回记 0、其余状态记冻结额并单独展示为“冻结中”。
+// 已结算记实收、已退回或已释放记 0、其余状态记冻结额并单独展示为“冻结中”。
 // drama_productions.spent_microcredits 只是流水线实收的缓存，展示与预算都不以它为准。
 
 // dramaBillingSettleGrace 是任务进入终态后等待订单结算或退回的时间。正常结算紧跟任务终态；
@@ -20,7 +20,7 @@ func dramaOrderSpend(order model.BillingOrder) (charged int64, held int64, settl
 	switch order.Status {
 	case model.BillingStatusSettled:
 		return order.ActualAmountMicrocredits, 0, true
-	case model.BillingStatusRefunded:
+	case model.BillingStatusRefunded, model.BillingStatusReleased:
 		return 0, 0, true
 	}
 	return 0, order.AmountMicrocredits, false

@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"time"
 
+	"yingce/backend/internal/assets"
 	"yingce/backend/internal/model"
 
 	"gorm.io/gorm"
@@ -94,6 +95,11 @@ func (s *Service) processResourceOffloadJob(ctx context.Context, job *model.Reso
 		s.cancelResourceOffload(job, owner, resource, "资源已删除或已不使用这份本地文件")
 		return
 	}
+	if resource.ObjectID != "" {
+		// 正常路径会在迁移及领取前排除待补传文件；异常旧任务保留重试，不能取消原补传。
+		s.retryResourceOffload(job, owner, "shared_object", "共享对象仍有存储迁移冲突，请稍后重试")
+		return
+	}
 	// 转码会把播放副本状态写回资源行，等转码结束再切换，避免远端资源带上本地播放副本。
 	if resource.PlaybackStatus == model.PlaybackStatusProcessing {
 		s.retryResourceOffload(job, owner, job.LastErrorCode, "等待播放副本转码完成")
@@ -143,11 +149,7 @@ func (s *Service) processResourceOffloadJob(ctx context.Context, job *model.Reso
 		return
 	}
 	if !switched {
-		latest, readErr := s.repo.Resource(job.ResourceID)
-		if readErr != nil {
-			latest = nil
-		}
-		s.cancelResourceOffload(job, owner, latest, "上传完成时资源已变化")
+		s.handleOffloadSwitchMiss(job, owner)
 		return
 	}
 	deleteAfter := time.Now().Add(resourceOffloadLocalRetention)
@@ -158,6 +160,20 @@ func (s *Service) processResourceOffloadJob(ctx context.Context, job *model.Reso
 		slog.Warn("resource offload expedite failed", "error", err)
 	}
 	s.logResourceOffload(job, resource, started, nil)
+}
+
+// handleOffloadSwitchMiss 处理 SwitchResourceToObjectStorage 未切换时的后续判断。
+func (s *Service) handleOffloadSwitchMiss(job *model.ResourceOffloadJob, owner string) {
+	latest, readErr := s.repo.Resource(job.ResourceID)
+	if readErr != nil && !errors.Is(readErr, gorm.ErrRecordNotFound) {
+		// 读取资源遇到临时数据库故障时不能误判为资源已删除而取消补传，保持任务可重试。
+		s.retryResourceOffload(job, owner, "resource_lookup_failed", readErr.Error())
+		return
+	}
+	if errors.Is(readErr, gorm.ErrRecordNotFound) {
+		latest = nil
+	}
+	s.cancelResourceOffload(job, owner, latest, "上传完成时资源已变化")
 }
 
 // cancelResourceOffload 结束不再需要的补传。资源已删除时，删除可能已上传的目标对象；
@@ -184,6 +200,10 @@ func (s *Service) removeUnreferencedLocalObject(objectKey, playbackKey string) b
 	}
 	if err := s.deleteLocalResourceObject(objectKey); err != nil {
 		slog.Warn("resource offload local cleanup failed", "error", err)
+		return false
+	}
+	if err := s.deleteLocalResourceObject(assets.ThumbnailObjectKey(objectKey)); err != nil {
+		slog.Warn("resource offload thumbnail cleanup failed", "error", err)
 		return false
 	}
 	if playbackKey != "" {

@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"yingce/backend/internal/model"
+	"yingce/backend/internal/protocol"
 )
 
 type providerError struct {
@@ -137,35 +138,40 @@ func (e providerStatePendingError) Unwrap() error { return e.Cause }
 type providerAnalyticsKey struct{}
 
 type providerAnalyticsContext struct {
-	Service           *Service
-	Billing           taskBillingLifecycle
-	UserID            string
-	TaskID            string
-	TraceID           string
-	RequestID         string
-	BillingOrderID    string
-	BillingMode       string
-	Capability        string
-	Operation         string
-	ChannelID         string
-	ProxyURL          string
-	Model             string
-	VideoSeconds      int
-	RequestKind       string
-	ProviderRequestID string
-	ConcurrencyLimit  int
+	Protocol              model.APICallProtocol
+	Service               *Service
+	Billing               *taskBillingCoordinator
+	UserID                string
+	TaskID                string
+	TraceID               string
+	RequestID             string
+	BillingOrderID        string
+	Capability            string
+	Operation             string
+	ChannelID             string
+	ProxyURL              string
+	Model                 string
+	VideoSeconds          int
+	RequestKind           string
+	ProviderRequestID     string
+	ProtocolReceipt       *protocolHTTPReceipt
+	ConcurrencyLimit      int
+	GenerationContentJSON string
+}
+
+func withProviderProtocol(ctx context.Context, metadata protocol.Metadata) context.Context {
+	analytics, ok := ctx.Value(providerAnalyticsKey{}).(providerAnalyticsContext)
+	if !ok {
+		return ctx
+	}
+	analytics.Protocol = apiCallProtocol(metadata)
+	return context.WithValue(ctx, providerAnalyticsKey{}, analytics)
 }
 
 func withProviderAnalytics(ctx context.Context, service *Service, task model.Task) context.Context {
 	metadata := providerAnalyticsContext{Service: service, UserID: task.UserID, TaskID: task.ID, TraceID: task.TraceID, RequestID: task.RequestID, BillingOrderID: task.BillingOrderID, Capability: capabilityFromTaskType(task.Type), Operation: task.Operation, Model: task.Model, ProviderRequestID: task.ProviderRequestID}
 	if service != nil {
 		metadata.Billing = service.taskBilling()
-	}
-	// 账单模式随请求上下文传递，流式协议据此只为 Token 计费开启 usage 终态块。
-	if service != nil && task.BillingOrderID != "" {
-		if order, err := service.repo.BillingOrder(task.BillingOrderID); err == nil {
-			metadata.BillingMode = order.BillingMode
-		}
 	}
 	var input struct {
 		Mode   string         `json:"mode"`
@@ -193,10 +199,7 @@ func resumedProviderRequestID(ctx context.Context) string {
 }
 
 func withProviderRequestKind(ctx context.Context, requestKind string) context.Context {
-	metadata, ok := ctx.Value(providerAnalyticsKey{}).(providerAnalyticsContext)
-	if !ok {
-		return ctx
-	}
+	metadata, _ := ctx.Value(providerAnalyticsKey{}).(providerAnalyticsContext)
 	metadata.RequestKind = requestKind
 	return context.WithValue(ctx, providerAnalyticsKey{}, metadata)
 }

@@ -150,36 +150,102 @@ func validateTargetTableNames(actual []string) error {
 	return nil
 }
 
+// migrationBatchSize 控制每次从源/目标读取的行数：大表按主键分页迁移，内存不随
+// 行数增长。测试可调小它来覆盖多页与游标边界。
+var migrationBatchSize = 1000
+
 func migrateTable[T any](name string) tableMigration {
 	return tableMigration{
 		name: name,
 		run: func(source *gorm.DB, target *gorm.DB, copyRows bool) (int, error) {
-			primaryKey, err := primaryKeyColumn[T](source)
+			fields, primaryKey, err := primaryKeySchema[T](source)
 			if err != nil {
 				return 0, err
 			}
-			var sourceRows []T
-			if err := source.Order(primaryKey).Find(&sourceRows).Error; err != nil {
-				return 0, err
-			}
-			if err := validateExplicitStringLengths(source, name, sourceRows); err != nil {
-				return 0, err
-			}
-			if copyRows && len(sourceRows) > 0 {
-				if err := target.CreateInBatches(&sourceRows, 100).Error; err != nil {
+			if copyRows {
+				if err := copyMigrationRows[T](source, target, name, primaryKey, fields); err != nil {
 					return 0, err
 				}
 			}
-
-			var targetRows []T
-			if err := target.Order(primaryKey).Find(&targetRows).Error; err != nil {
-				return 0, err
-			}
-			if !equivalent(reflect.ValueOf(sourceRows), reflect.ValueOf(targetRows)) {
-				return 0, errors.New("源数据与目标数据逐字段核对不一致")
-			}
-			return len(sourceRows), nil
+			return verifyMigrationRows[T](source, target, primaryKey, fields)
 		},
+	}
+}
+
+// readMigrationPage 按主键游标读取一批数据。复合主键用行值比较，避免 OFFSET
+// 分页在大表上的平方级成本。
+func readMigrationPage[T any](db *gorm.DB, primaryKey string, fields []*schema.Field, cursor []any, limit int) ([]T, []any, error) {
+	query := db.Order(primaryKey).Limit(limit)
+	if len(cursor) > 0 {
+		if len(cursor) == 1 {
+			query = query.Where(primaryKey+" > ?", cursor[0])
+		} else {
+			placeholders := make([]string, len(cursor))
+			for index := range placeholders {
+				placeholders[index] = "?"
+			}
+			query = query.Where("("+primaryKey+") > ("+strings.Join(placeholders, ", ")+")", cursor...)
+		}
+	}
+	var rows []T
+	if err := query.Find(&rows).Error; err != nil {
+		return nil, nil, err
+	}
+	if len(rows) == 0 {
+		return rows, nil, nil
+	}
+	last := reflect.ValueOf(rows[len(rows)-1])
+	next := make([]any, len(fields))
+	for index, field := range fields {
+		value, _ := field.ValueOf(context.Background(), last)
+		next[index] = value
+	}
+	return rows, next, nil
+}
+
+func copyMigrationRows[T any](source, target *gorm.DB, tableName, primaryKey string, fields []*schema.Field) error {
+	var cursor []any
+	for {
+		rows, next, err := readMigrationPage[T](source, primaryKey, fields, cursor, migrationBatchSize)
+		if err != nil {
+			return err
+		}
+		if len(rows) == 0 {
+			return nil
+		}
+		if err := validateExplicitStringLengths(source, tableName, rows); err != nil {
+			return err
+		}
+		if err := target.CreateInBatches(&rows, 100).Error; err != nil {
+			return err
+		}
+		if len(rows) < migrationBatchSize {
+			return nil
+		}
+		cursor = next
+	}
+}
+
+func verifyMigrationRows[T any](source, target *gorm.DB, primaryKey string, fields []*schema.Field) (int, error) {
+	total := 0
+	var cursor []any
+	for {
+		sourceRows, next, err := readMigrationPage[T](source, primaryKey, fields, cursor, migrationBatchSize)
+		if err != nil {
+			return 0, err
+		}
+		targetRows, _, err := readMigrationPage[T](target, primaryKey, fields, cursor, migrationBatchSize)
+		if err != nil {
+			return 0, err
+		}
+		if !equivalent(reflect.ValueOf(sourceRows), reflect.ValueOf(targetRows)) {
+			return 0, errors.New("源数据与目标数据逐字段核对不一致")
+		}
+		total += len(sourceRows)
+		if len(sourceRows) < migrationBatchSize {
+			return total, nil
+		}
+		cursor = next
 	}
 }
 
@@ -279,19 +345,20 @@ func primaryKeyValue(fields []*schema.Field, rowValue reflect.Value) string {
 	return strings.Join(parts, ",")
 }
 
-func primaryKeyColumn[T any](db *gorm.DB) (string, error) {
+func primaryKeySchema[T any](db *gorm.DB) ([]*schema.Field, string, error) {
 	statement := &gorm.Statement{DB: db}
 	if err := statement.Parse(new(T)); err != nil {
-		return "", err
+		return nil, "", err
 	}
 	if len(statement.Schema.PrimaryFields) == 0 {
-		return "", fmt.Errorf("表 %s 必须有主键", statement.Schema.Table)
+		return nil, "", fmt.Errorf("表 %s 必须有主键", statement.Schema.Table)
 	}
-	columns := make([]string, 0, len(statement.Schema.PrimaryFields))
-	for _, field := range statement.Schema.PrimaryFields {
+	fields := statement.Schema.PrimaryFields
+	columns := make([]string, 0, len(fields))
+	for _, field := range fields {
 		columns = append(columns, field.DBName)
 	}
-	return strings.Join(columns, ", "), nil
+	return fields, strings.Join(columns, ", "), nil
 }
 
 var timeType = reflect.TypeOf(time.Time{})
@@ -370,11 +437,16 @@ func migrations() []tableMigration {
 		migrateTable[model.Tool]("tools"),
 		migrateTable[model.ToolFavorite]("tool_favorites"),
 		migrateTable[model.User]("users"),
+		migrateTable[model.Team]("teams"),
+		migrateTable[model.TeamMembership]("team_memberships"),
+		migrateTable[model.TeamInvitation]("team_invitations"),
+		migrateTable[model.CreditTransfer]("credit_transfers"),
 		migrateTable[model.UserGroup]("user_groups"),
 		migrateTable[model.UserGroupChannel]("user_group_channels"),
 		migrateTable[model.UserAvatar]("user_avatars"),
 		migrateTable[model.UserFeedback]("user_feedbacks"),
 		migrateTable[model.DramaProduction]("drama_productions"),
+		migrateTable[model.DramaSettingsPreset]("drama_settings_presets"),
 		migrateTable[model.DramaCast]("drama_casts"),
 		migrateTable[model.DramaEpisode]("drama_episodes"),
 		migrateTable[model.DramaShot]("drama_shots"),
@@ -386,19 +458,30 @@ func migrations() []tableMigration {
 		migrateTable[model.UserIdentity]("user_identities"),
 		migrateTable[model.OAuthState]("o_auth_states"),
 		migrateTable[model.EmailVerificationCode]("email_verification_codes"),
+		migrateTable[model.EmailLog]("email_logs"),
+		migrateTable[model.UserNotificationSetting]("user_notification_settings"),
 		migrateTable[model.AuthVerification]("auth_verifications"),
 		migrateTable[model.NotificationQuota]("notification_quota"),
 		migrateTable[model.SMSChannel]("sms_channels"),
 		migrateTable[model.SMSRecord]("sms_records"),
+		migrateTable[model.ChannelWebsite]("channel_websites"),
 		migrateTable[model.ModelChannel]("model_channels"),
 		migrateTable[model.ChannelModel]("channel_models"),
 		migrateTable[model.ChannelModelPriceTier]("channel_model_price_tiers"),
+		migrateTable[model.ChannelCatalogSnapshot]("channel_catalog_snapshots"),
+		migrateTable[model.ChannelProtocolSelection]("channel_protocol_selections"),
 		migrateTable[model.IDSequence]("id_sequences"),
 		migrateTable[model.LogicalModel]("logical_models"),
 		migrateTable[model.LogicalModelRevision]("logical_model_revisions"),
 		migrateTable[model.LogicalModelRoute]("logical_model_routes"),
 		migrateTable[model.RouteAttempt]("route_attempts"),
 		migrateTable[model.ApiCallLog]("api_call_logs"),
+		migrateTable[model.SiteTrafficEvent]("site_traffic_events"),
+		migrateTable[model.MCPServerTemplate]("mcp_server_templates"),
+		migrateTable[model.MCPConnection]("mcp_connections"),
+		migrateTable[model.MCPConnectionGrant]("mcp_connection_grants"),
+		migrateTable[model.MCPToolExecution]("mcp_tool_executions"),
+		migrateTable[model.MCPStorageUsage]("mcp_storage_usages"),
 		migrateTable[model.ModelPricing]("model_pricings"),
 		migrateTable[model.CreditAccount]("credit_accounts"),
 		migrateTable[model.CreditLedgerEntry]("credit_ledger_entries"),
@@ -406,6 +489,7 @@ func migrations() []tableMigration {
 		migrateTable[model.ReferralBinding]("referral_bindings"),
 		migrateTable[model.ReferralCommission]("referral_commissions"),
 		migrateTable[model.BillingOrder]("billing_orders"),
+		migrateTable[model.MediaParseLog]("media_parse_logs"),
 		migrateTable[model.TopupProduct]("topup_products"),
 		migrateTable[model.PaymentProviderConfig]("payment_provider_configs"),
 		migrateTable[model.PaymentOrder]("payment_orders"),
@@ -419,20 +503,29 @@ func migrations() []tableMigration {
 		migrateTable[model.AdminAuditEvent]("admin_audit_events"),
 		migrateTable[model.UserDailyActivity]("user_daily_activities"),
 		migrateTable[model.SystemSetting]("system_settings"),
+		migrateTable[model.DatabaseBackup]("database_backups"),
 		migrateTable[model.PluginPlatformState]("plugin_platform_states"),
 		migrateTable[model.UserPluginState]("user_plugin_states"),
 		migrateTable[model.ArkPrivateAssetBinding]("ark_private_asset_bindings"),
+		migrateTable[model.ArkPortraitSession]("ark_portrait_sessions"),
+		migrateTable[model.ArkPortraitGroup]("ark_portrait_groups"),
+		migrateTable[model.ArkPortraitAsset]("ark_portrait_assets"),
+		migrateTable[model.ArkPortraitGroupGrant]("ark_portrait_group_grants"),
 		migrateTable[model.UserOSSSetting]("user_oss_settings"),
 		migrateTable[model.StorageLocation]("storage_locations"),
 		migrateTable[model.UserDailyUploadUsage]("user_daily_upload_usages"),
 		migrateTable[model.UploadReservation]("upload_reservations"),
+		migrateTable[model.UploadStorageLock]("upload_storage_locks"),
 		migrateTable[model.Skill]("skills"),
 		migrateTable[model.SkillLibraryCategory]("skill_library_categories"),
 		migrateTable[model.SkillVersion]("skill_versions"),
 		migrateTable[model.SkillFile]("skill_files"),
 		migrateTable[model.UserSkillState]("user_skill_states"),
 		migrateTable[model.BuiltinSkillTombstone]("builtin_skill_tombstones"),
+		migrateTable[model.ResourceObject]("resource_objects"),
 		migrateTable[model.Resource]("resources"),
+		migrateTable[model.ResourceObjectPin]("resource_object_pins"),
+		migrateTable[model.TeamAssetPublication]("team_asset_publications"),
 		migrateTable[model.ResourceDeletionJob]("resource_deletion_jobs"),
 		migrateTable[model.ResourceOffloadJob]("resource_offload_jobs"),
 		migrateTable[model.AnnouncementImageDraft]("announcement_image_drafts"),
@@ -447,6 +540,15 @@ func migrations() []tableMigration {
 		migrateTable[model.CharacterVoiceBinding]("character_voice_bindings"),
 		migrateTable[model.Project]("projects"),
 		migrateTable[model.StyleProfile]("style_profiles"),
+		migrateTable[model.EcommerceProject]("ecommerce_projects"),
+		migrateTable[model.EcommerceRound]("ecommerce_rounds"),
+		migrateTable[model.EcommerceKnowledgeSource]("ecommerce_knowledge_sources"),
+		migrateTable[model.EcommerceKnowledgeEntry]("ecommerce_knowledge_entries"),
+		migrateTable[model.EcommerceCreativeRecommendation]("ecommerce_creative_recommendations"),
+		migrateTable[model.EcommerceAgentAnalysis]("ecommerce_agent_analyses"),
+		migrateTable[model.EcommerceAgentRun]("ecommerce_agent_runs"),
+		migrateTable[model.EcommerceAgentPage]("ecommerce_agent_pages"),
+		migrateTable[model.EcommerceAgentCanvasVersion]("ecommerce_agent_canvas_versions"),
 		migrateTable[model.ProjectUnit]("project_units"),
 		migrateTable[model.CanvasUnitLink]("canvas_unit_links"),
 		migrateTable[model.Shot]("shots"),
@@ -464,6 +566,11 @@ func migrations() []tableMigration {
 		migrateTable[model.CanvasSnapshot]("canvas_snapshots"),
 		migrateTable[model.CanvasSnapshotResource]("canvas_snapshot_resources"),
 		migrateTable[model.CanvasShare]("canvas_shares"),
+		migrateTable[model.DiscoverCanvas]("discover_canvases"),
+		migrateTable[model.DiscoverCanvasLike]("discover_canvas_likes"),
+		migrateTable[model.DiscoverCanvasClone]("discover_canvas_clones"),
+		migrateTable[model.CanvasTransferExport]("canvas_transfer_exports"),
+		migrateTable[model.CanvasTransferImport]("canvas_transfer_imports"),
 		migrateTable[model.PromptTemplate]("prompt_templates"),
 		migrateTable[model.UserPromptCustomization]("user_prompt_customizations"),
 		migrateTable[model.Announcement]("announcements"),
@@ -471,10 +578,18 @@ func migrations() []tableMigration {
 		migrateTable[model.BannerAnnouncement]("banner_announcements"),
 		migrateTable[model.CreationRun]("creation_runs"),
 		migrateTable[model.CreationSubmission]("creation_submissions"),
+		migrateTable[model.CreationConversation]("creation_conversations"),
+		migrateTable[model.CreationConversationMessage]("creation_conversation_messages"),
+		migrateTable[model.CreationConversationResource]("creation_conversation_resources"),
 		migrateTable[model.Task]("tasks"),
+		migrateTable[model.TaskResourceReference]("task_resource_references"),
 		migrateTable[model.WorkbenchTool]("workbench_tools"),
 		migrateTable[model.WorkbenchPreset]("workbench_presets"),
+		migrateTable[model.InspirationFeedEntry]("inspiration_feed_entries"),
+		migrateTable[model.PoseLibrarySource]("pose_library_sources"),
+		migrateTable[model.PoseLibraryItem]("pose_library_items"),
 		migrateTable[model.CloudAgentExecution]("cloud_agent_executions"),
+		migrateTable[model.CloudAgentHistoryArchive]("cloud_agent_history_archives"),
 		migrateTable[model.CloudAgentEventRecord]("cloud_agent_event_records"),
 		migrateTable[model.CloudAgentMessageRecord]("cloud_agent_message_records"),
 		migrateTable[model.CloudAgentCanvasMutation]("cloud_agent_canvas_mutations"),
@@ -488,6 +603,16 @@ func migrations() []tableMigration {
 		migrateTable[model.AgentMemoryRevision]("agent_memory_revisions"),
 		migrateTable[model.AgentMemoryDocument]("agent_memory_documents"),
 		migrateTable[model.AgentMemoryDocumentRevision]("agent_memory_document_revisions"),
+		migrateTable[model.AgentStorageUsage]("agent_storage_usages"),
+		migrateTable[model.BridgeDevice]("bridge_devices"),
+		migrateTable[model.BridgePairingSession]("bridge_pairing_sessions"),
+		migrateTable[model.BridgeCapabilitySnapshot]("bridge_capability_snapshots"),
+		migrateTable[model.BridgeJob]("bridge_jobs"),
+		migrateTable[model.BridgeJobAttempt]("bridge_job_attempts"),
+		migrateTable[model.BridgeControlOutbox]("bridge_control_outboxes"),
+		migrateTable[model.BridgeJobEvent]("bridge_job_events"),
+		migrateTable[model.BridgeArtifact]("bridge_artifacts"),
+		migrateTable[model.BridgeSessionGrant]("bridge_session_grants"),
 		migrateTable[model.TaskTextDelta]("task_text_delta"),
 		migrateTable[model.TaskLog]("task_logs"),
 		migrateTable[model.Result]("results"),

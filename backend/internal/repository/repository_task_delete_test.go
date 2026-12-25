@@ -16,7 +16,7 @@ func TestDeleteTerminalTaskRemovesHistoryAndPreservesResources(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := db.AutoMigrate(
-		&model.Task{}, &model.TaskTextDelta{}, &model.TaskLog{}, &model.Result{}, &model.ApiCallLog{}, &model.RouteAttempt{},
+		&model.Task{}, &model.TaskResourceReference{}, &model.TaskTextDelta{}, &model.TaskLog{}, &model.Result{}, &model.ApiCallLog{}, &model.RouteAttempt{},
 		&model.AssetRepresentation{}, &model.Resource{}, &model.BillingOrder{},
 		&model.ShotArtifact{}, &model.CreationSubmission{}, &model.DramaTake{}, &model.DramaJob{},
 		&model.AgentMemoryProposal{}, &model.ResourceOffloadJob{}, &model.WorkflowStepTask{}, &model.ProductionTaskLink{},
@@ -32,6 +32,12 @@ func TestDeleteTerminalTaskRemovesHistoryAndPreservesResources(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := db.Create(&model.Resource{ID: "resource-kept", UserID: userID, Kind: "audio"}).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Create(&model.TaskResourceReference{TaskID: taskID, ResourceID: "resource-kept", Role: model.TaskResourceResult}).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Create(&model.CreationSubmission{ID: "used", UserID: userID, TaskID: &taskID, ApprovedAt: &createdAt}).Error; err != nil {
 		t.Fatal(err)
 	}
 	if err := db.Create(&model.AssetRepresentation{
@@ -92,6 +98,14 @@ func TestDeleteTerminalTaskRemovesHistoryAndPreservesResources(t *testing.T) {
 	if err := db.First(&otherDelta, "id = ?", "delta-other").Error; err != nil {
 		t.Fatalf("foreign history row was removed: %v", err)
 	}
+	var count int64
+	if err := db.Model(&model.TaskResourceReference{}).Where("task_id = ?", taskID).Count(&count).Error; err != nil || count != 0 {
+		t.Fatalf("retained task references = %d, err = %v", count, err)
+	}
+	var submission model.CreationSubmission
+	if err := db.First(&submission, "id = ?", "used").Error; err != nil || submission.TaskID != nil || submission.RevokedAt == nil {
+		t.Fatalf("detached submission = %+v, err = %v", submission, err)
+	}
 	var representation model.AssetRepresentation
 	if err := db.First(&representation, "id = ?", "representation-kept").Error; err != nil {
 		t.Fatal(err)
@@ -145,11 +159,11 @@ func TestDeleteTerminalTaskPreservesReservedAudioOrderWithoutPreSubmitProof(t *t
 		t.Fatal(err)
 	}
 	if err := db.Create([]model.BillingOrder{
-		{ID: "order-accepted", UserID: userID, TaskID: "task-accepted", Capability: model.WorkbenchKindAudio, Status: model.BillingStatusReserved, AmountMicrocredits: 100, ReservedAmountMicrocredits: 100},
-		{ID: "order-unknown", UserID: userID, TaskID: "task-unknown", Capability: model.WorkbenchKindAudio, Status: model.BillingStatusReserved, AmountMicrocredits: 100, ReservedAmountMicrocredits: 100},
-		{ID: "order-cleanup", UserID: userID, TaskID: "task-cleanup", Capability: model.WorkbenchKindAudio, Status: model.BillingStatusReserved, AmountMicrocredits: 100, ReservedAmountMicrocredits: 100},
-		{ID: "order-stale", UserID: userID, TaskID: "task-stale", Capability: model.WorkbenchKindAudio, Status: model.BillingStatusReserved, AmountMicrocredits: 100, ReservedAmountMicrocredits: 100},
-		{ID: "order-mismatch", UserID: userID, TaskID: "other-task", Capability: model.WorkbenchKindAudio, Status: model.BillingStatusReserved, AmountMicrocredits: 100, ReservedAmountMicrocredits: 100},
+		{ID: "order-accepted", IdempotencyKey: "order-accepted", UserID: userID, TaskID: "task-accepted", Capability: model.WorkbenchKindAudio, Status: model.BillingStatusReserved, AmountMicrocredits: 100, ReservedAmountMicrocredits: 100},
+		{ID: "order-unknown", IdempotencyKey: "order-unknown", UserID: userID, TaskID: "task-unknown", Capability: model.WorkbenchKindAudio, Status: model.BillingStatusReserved, AmountMicrocredits: 100, ReservedAmountMicrocredits: 100},
+		{ID: "order-cleanup", IdempotencyKey: "order-cleanup", UserID: userID, TaskID: "task-cleanup", Capability: model.WorkbenchKindAudio, Status: model.BillingStatusReserved, AmountMicrocredits: 100, ReservedAmountMicrocredits: 100},
+		{ID: "order-stale", IdempotencyKey: "order-stale", UserID: userID, TaskID: "task-stale", Capability: model.WorkbenchKindAudio, Status: model.BillingStatusReserved, AmountMicrocredits: 100, ReservedAmountMicrocredits: 100},
+		{ID: "order-mismatch", IdempotencyKey: "order-mismatch", UserID: userID, TaskID: "other-task", Capability: model.WorkbenchKindAudio, Status: model.BillingStatusReserved, AmountMicrocredits: 100, ReservedAmountMicrocredits: 100},
 	}).Error; err != nil {
 		t.Fatal(err)
 	}
@@ -188,7 +202,7 @@ func openTaskDeleteTestDB(t *testing.T, name string) *gorm.DB {
 		t.Fatal(err)
 	}
 	if err := db.AutoMigrate(
-		&model.Task{}, &model.TaskTextDelta{}, &model.TaskLog{}, &model.Result{}, &model.ApiCallLog{}, &model.RouteAttempt{},
+		&model.Task{}, &model.TaskResourceReference{}, &model.TaskTextDelta{}, &model.TaskLog{}, &model.Result{}, &model.ApiCallLog{}, &model.RouteAttempt{},
 		&model.AssetRepresentation{}, &model.Resource{}, &model.BillingOrder{}, &model.ShotArtifact{}, &model.CreationSubmission{}, &model.DramaTake{}, &model.DramaJob{},
 		&model.AgentMemoryProposal{}, &model.ResourceOffloadJob{}, &model.WorkflowStepTask{}, &model.ProductionTaskLink{}, &model.CloudAgentExecution{},
 		&model.CreditAccount{}, &model.CreditLedgerEntry{},
@@ -210,11 +224,17 @@ func TestDeleteTerminalTaskRejectsActiveAndForeignTasks(t *testing.T) {
 		{ID: "task-running", UserID: "owner", Status: model.TaskStatusRunning},
 		{ID: "task-queued", UserID: "owner", Status: model.TaskStatusQueued},
 		{ID: "task-foreign", UserID: "other", Status: model.TaskStatusSucceeded},
+		{ID: "task-replay", UserID: "owner", Status: model.TaskStatusTextReplay},
+		{ID: "task-unknown", UserID: "owner", Status: model.TaskStatus("unknown")},
+		{ID: "task-team", UserID: model.TeamContentKey("team"), Status: model.TaskStatusSucceeded},
 	}).Error; err != nil {
 		t.Fatal(err)
 	}
 	repo := New(db)
-	for _, taskID := range []string{"task-running", "task-queued"} {
+	if err := repo.DeleteTerminalTask(model.TeamContentKey("team"), "task-team"); !errors.Is(err, gorm.ErrRecordNotFound) {
+		t.Fatalf("team delete error = %v", err)
+	}
+	for _, taskID := range []string{"task-running", "task-queued", "task-replay", "task-unknown"} {
 		if err := repo.DeleteTerminalTask("owner", taskID); !errors.Is(err, ErrTaskStateConflict) {
 			t.Fatalf("delete %s error = %v, want state conflict", taskID, err)
 		}

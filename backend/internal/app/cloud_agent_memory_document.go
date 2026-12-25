@@ -100,6 +100,7 @@ type cloudAgentMemorySnapshot struct {
 	Mode     string `json:"mode,omitempty"`
 	Revision int64  `json:"revision,omitempty"`
 	Text     string `json:"text,omitempty"`
+	WorkText string `json:"workText,omitempty"`
 }
 
 func agentMemoryMode(mode string) string {
@@ -385,8 +386,11 @@ func agentMemorySnapshotText(mode string, capacity int, entries []model.AgentMem
 	if used*100 >= capacity*80 {
 		b.WriteString("，接近上限：新增前先合并或删除过时条目")
 	}
-	if mode == model.AgentMemoryDocumentModeReview {
+	switch mode {
+	case model.AgentMemoryDocumentModeReview:
 		b.WriteString("。当前为需确认模式：你的修改会先交给用户确认")
+	case model.AgentMemoryDocumentModeAuto:
+		b.WriteString("。当前为自动模式：新增条目直接生效；改写或删除已有条目会先交给用户确认")
 	}
 	b.WriteString("\n")
 	if len(entries) == 0 {
@@ -504,7 +508,7 @@ func (s *Service) ensureAgentMemoryDocument(userID string) (*model.AgentMemoryDo
 }
 
 // cloudAgentMemorySnapshotForRun 冻结本轮记忆快照；关闭记忆时既不注入也不暴露写入工具。
-func (s *Service) cloudAgentMemorySnapshotForRun(userID, prompt string) (cloudAgentMemorySnapshot, error) {
+func (s *Service) cloudAgentMemorySnapshotForRun(userID, prompt string, parentRunID ...string) (cloudAgentMemorySnapshot, error) {
 	doc, err := s.ensureAgentMemoryDocument(userID)
 	if err != nil {
 		return cloudAgentMemorySnapshot{}, err
@@ -517,5 +521,17 @@ func (s *Service) cloudAgentMemorySnapshotForRun(userID, prompt string) (cloudAg
 	if err != nil {
 		return cloudAgentMemorySnapshot{}, err
 	}
-	return cloudAgentMemorySnapshot{Mode: mode, Revision: doc.Revision, Text: agentMemorySnapshotText(mode, agentMemoryCapacityOf(doc), entries, agentMemoryNudge(prompt))}, nil
+	excludeRunID := ""
+	if len(parentRunID) > 0 {
+		excludeRunID = parentRunID[0]
+	}
+	work, err := s.agentMemoryRecallWork(userID, excludeRunID, "", agentMemoryRecallSnapshotLimit)
+	if err != nil {
+		return cloudAgentMemorySnapshot{}, err
+	}
+	return cloudAgentMemorySnapshot{
+		Mode: mode, Revision: doc.Revision,
+		Text:     agentMemorySnapshotText(mode, agentMemoryCapacityOf(doc), entries, agentMemoryNudge(prompt)),
+		WorkText: agentMemoryWorkRecallText(work),
+	}, nil
 }

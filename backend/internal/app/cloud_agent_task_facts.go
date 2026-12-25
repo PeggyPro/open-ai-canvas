@@ -65,6 +65,8 @@ func cloudAgentChargeState(status model.BillingStatus) (string, string) {
 	switch status {
 	case model.BillingStatusSettled:
 		return "settled", "已结算，实际扣费以 actualCredits 为准"
+	case model.BillingStatusReleased:
+		return "released", "预授权已释放，未扣费"
 	case model.BillingStatusRefunded:
 		return "refunded", "已退款，本次不计入已消费"
 	case model.BillingStatusReserved, model.BillingStatusRunning:

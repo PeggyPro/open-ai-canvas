@@ -55,22 +55,29 @@ func (r *Repository) PublicSkillCategoryCounts() (map[string]int64, error) {
 	return counts, nil
 }
 
+func readableSkills(query *gorm.DB) *gorm.DB {
+	return query.Where("skills.status IN (?, ?)", model.SkillStatusEnabled, model.SkillStatusRetired)
+}
+
 func (r *Repository) Skills(filter SkillListFilter) ([]model.Skill, int64, error) {
-	query := r.db.Model(&model.Skill{}).Where("skills.status = ?", 1)
+	query := r.db.Model(&model.Skill{})
 	switch filter.Scope {
+	case "available":
+		query = query.Scopes(readableSkills).Joins("LEFT JOIN user_skill_states ON user_skill_states.skill_id = skills.id AND user_skill_states.user_id = ?", filter.UserID).
+			Where("skills.owner_id = ? OR (skills.is_private = ? AND (skills.status = ? OR user_skill_states.added = ?))", filter.UserID, false, model.SkillStatusEnabled, true)
 	case "mine":
-		query = query.Joins("LEFT JOIN user_skill_states ON user_skill_states.skill_id = skills.id AND user_skill_states.user_id = ?", filter.UserID).
+		query = query.Scopes(readableSkills).Joins("LEFT JOIN user_skill_states ON user_skill_states.skill_id = skills.id AND user_skill_states.user_id = ?", filter.UserID).
 			Where("skills.owner_id = ? OR (user_skill_states.added = ? AND skills.is_private = ?)", filter.UserID, true, false)
 	case "created":
-		query = query.Where("skills.owner_id = ?", filter.UserID)
+		query = query.Scopes(readableSkills).Where("skills.owner_id = ?", filter.UserID)
 		if filter.LibraryCategoryID != "" || filter.LibraryUncategorized {
 			query = query.Joins("LEFT JOIN user_skill_states ON user_skill_states.skill_id = skills.id AND user_skill_states.user_id = ?", filter.UserID)
 		}
 	case "favorites":
-		query = query.Joins("JOIN user_skill_states ON user_skill_states.skill_id = skills.id AND user_skill_states.user_id = ? AND user_skill_states.liked = ?", filter.UserID, true).
+		query = query.Scopes(readableSkills).Joins("JOIN user_skill_states ON user_skill_states.skill_id = skills.id AND user_skill_states.user_id = ? AND user_skill_states.liked = ?", filter.UserID, true).
 			Where("skills.owner_id = ? OR skills.is_private = ?", filter.UserID, false)
 	default:
-		query = query.Where("skills.is_private = ?", false)
+		query = query.Where("skills.status = ? AND skills.is_private = ?", model.SkillStatusEnabled, false)
 	}
 	if filter.Search != "" {
 		pattern := "%" + strings.ToLower(filter.Search) + "%"
@@ -107,30 +114,89 @@ func (r *Repository) Skills(filter SkillListFilter) ([]model.Skill, int64, error
 		order = "(skills.initial_added_count + (SELECT COUNT(*) FROM user_skill_states metric_states WHERE metric_states.skill_id = skills.id AND metric_states.added = true)) desc, skills.updated_at desc"
 	}
 	var skills []model.Skill
-	err := query.Select("skills.*").Order(order).Limit(filter.Limit).Offset(filter.Offset).Find(&skills).Error
+	err := query.Select("skills.*").Order(order + ", skills.id").Limit(filter.Limit).Offset(filter.Offset).Find(&skills).Error
 	return skills, total, err
-}
-
-// 内置技能使用稳定的外部技能 ID 幂等更新，用户加入和收藏关系保留在独立状态表中。
-func (r *Repository) UpsertBuiltinSkills(skills []model.Skill) error {
-	if len(skills) == 0 {
-		return errors.New("builtin skills are empty")
-	}
-	return r.db.Clauses(clause.OnConflict{
-		Columns: []clause.Column{{Name: "id"}},
-		DoUpdates: clause.AssignmentColumns([]string{
-			"owner_id", "author_name", "author_avatar_url", "name", "description", "instruction", "status", "source", "tag", "sort_weight", "is_private",
-			"markdown_url", "showcase_media_json", "extra_info", "initial_like_count", "initial_added_count", "created_at", "updated_at",
-		}),
-	}).Create(&skills).Error
 }
 
 func (r *Repository) Skill(id string) (*model.Skill, error) {
 	var skill model.Skill
-	if err := r.db.First(&skill, "id = ? AND status = ?", id, 1).Error; err != nil {
+	if err := r.db.Scopes(readableSkills).First(&skill, "id = ?", id).Error; err != nil {
 		return nil, err
 	}
 	return &skill, nil
+}
+
+// SkillAnyStatus 读取技能而不过滤上架状态，只给管理员入口和内置技能同步使用。
+func (r *Repository) SkillAnyStatus(id string) (*model.Skill, error) {
+	var skill model.Skill
+	if err := r.db.First(&skill, "id = ?", id).Error; err != nil {
+		return nil, err
+	}
+	return &skill, nil
+}
+
+func (r *Repository) SkillsByIDsAnyStatus(ids []string) ([]model.Skill, error) {
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	var skills []model.Skill
+	err := r.db.Where("id IN ?", ids).Find(&skills).Error
+	return skills, err
+}
+
+type AdminSkillListFilter struct {
+	Keyword    string
+	Status     string
+	SourceType string
+	Tag        string
+	Limit      int
+	Offset     int
+}
+
+// AdminSkills 列出全部技能（含私有和已下架），按最近更新排序。
+func (r *Repository) AdminSkills(filter AdminSkillListFilter) ([]model.Skill, int64, error) {
+	query := r.db.Model(&model.Skill{})
+	switch filter.Status {
+	case "enabled":
+		query = query.Where("skills.status = ?", model.SkillStatusEnabled)
+	case "disabled":
+		query = query.Where("COALESCE(skills.status, 0) = ?", model.SkillStatusDisabled)
+	case "retired":
+		query = query.Where("skills.status = ?", model.SkillStatusRetired)
+	}
+	switch filter.SourceType {
+	case "":
+	case "markdown":
+		query = query.Where("skills.source_type IN ?", []string{"markdown", ""})
+	default:
+		query = query.Where("skills.source_type = ?", filter.SourceType)
+	}
+	if filter.Tag != "" {
+		query = query.Where("skills.tag = ?", filter.Tag)
+	}
+	if filter.Keyword != "" {
+		pattern := "%" + strings.ToLower(filter.Keyword) + "%"
+		query = query.Joins("LEFT JOIN users skill_owners ON skill_owners.id = skills.owner_id").
+			Where("skills.id = ? OR lower(skills.name) LIKE ? OR lower(skills.description) LIKE ? OR lower(skills.author_name) LIKE ? OR lower(skill_owners.display_name) LIKE ? OR lower(skill_owners.username) LIKE ? OR lower(skills.source_url) LIKE ?",
+				filter.Keyword, pattern, pattern, pattern, pattern, pattern, pattern)
+	}
+	var total int64
+	if err := query.Count(&total).Error; err != nil {
+		return nil, 0, err
+	}
+	var skills []model.Skill
+	err := query.Select("skills.*").Order("skills.updated_at desc, skills.id asc").Limit(filter.Limit).Offset(filter.Offset).Find(&skills).Error
+	return skills, total, err
+}
+
+// UpdateSkillStatus 只改上架状态，不刷新 updated_at，避免下架 / 上架改变技能广场的“最近更新”排序。
+func (r *Repository) UpdateSkillStatus(id string, status int) error {
+	return r.db.Model(&model.Skill{}).Where("id = ?", id).UpdateColumn("status", status).Error
+}
+
+// UpdateSkillFields 按列更新技能行，避免整行保存覆盖并发写入的状态或版本字段。
+func (r *Repository) UpdateSkillFields(id string, fields map[string]any) error {
+	return r.db.Model(&model.Skill{}).Where("id = ?", id).Updates(fields).Error
 }
 
 func (r *Repository) CreateSkill(skill *model.Skill, ownerState *model.UserSkillState) error {

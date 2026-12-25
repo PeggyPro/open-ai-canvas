@@ -200,7 +200,7 @@ func TestAutoRefundableBillingOrdersExcludesLegacyInputAudio(t *testing.T) {
 	}).Error; err != nil {
 		t.Fatal(err)
 	}
-	orders, err := (&Repository{db: db}).AutoRefundableBillingOrders(10)
+	orders, err := (&Repository{db: db}).AutoRefundableBillingOrders(10, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -270,7 +270,7 @@ func TestAutoRefundableBillingOrdersQuarantinesDetachedUnknownCapability(t *test
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := db.AutoMigrate(&model.BillingOrder{}); err != nil {
+	if err := db.AutoMigrate(&model.Task{}, &model.BillingOrder{}); err != nil {
 		t.Fatal(err)
 	}
 	if err := db.Create(&model.BillingOrder{
@@ -279,12 +279,50 @@ func TestAutoRefundableBillingOrdersQuarantinesDetachedUnknownCapability(t *test
 	}).Error; err != nil {
 		t.Fatal(err)
 	}
-	orders, err := (&Repository{db: db}).AutoRefundableBillingOrders(10)
+	orders, err := (&Repository{db: db}).AutoRefundableBillingOrders(10, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(orders) != 0 {
 		t.Fatalf("detached unknown-capability orders = %#v, want quarantined", orders)
+	}
+}
+
+func TestAudioAutoRefundRechecksCapabilityAndAllowsRetryOnlyAfterRelease(t *testing.T) {
+	for _, driver := range []string{"sqlite", "postgres"} {
+		t.Run(driver, func(t *testing.T) {
+			db := newBillingTerminalDB(t, driver)
+			repo := New(db)
+			order := seedBillingTerminalOrder(t, db, "audio-retry", model.BillingStatusRunning, model.TaskStatusFailed)
+			items, err := repo.AutoRefundableBillingOrders(5, nil)
+			if err != nil || len(items) != 1 || items[0].ID != order.ID {
+				t.Fatalf("initial candidates = %+v, err = %v", items, err)
+			}
+			const diagnostic = `{"phase":"execution","submissionOutcome":"not_submitted","retryClass":"platform_retry"}`
+			if err := db.Model(&model.Task{}).Where("id = ?", order.TaskID).Updates(map[string]any{
+				"type": "canvas_audio", "input_json": `{"mode":"audio"}`, "execution_diagnostic_json": diagnostic,
+			}).Error; err != nil {
+				t.Fatal(err)
+			}
+			if changed, err := repo.AutoRefundBillingOrder(order.ID, "stale candidate"); err != nil || changed {
+				t.Fatalf("auto refund = %v, err = %v", changed, err)
+			}
+			prepared := &model.Task{ID: order.TaskID, InputJSON: `{"mode":"audio"}`, ExecutionDiagnosticJSON: diagnostic}
+			if _, err := repo.RetryTaskWithBilling(order.UserID, prepared, nil, 10, func(*Repository, *model.Task, *model.BillingOrder) error { return nil }); err == nil {
+				t.Fatal("retry refunded an audio reservation")
+			}
+			if err := repo.ReleaseBillingReservation(order.ID, "not submitted"); err != nil {
+				t.Fatal(err)
+			}
+			retried, err := repo.RetryTaskWithBilling(order.UserID, prepared, nil, 10)
+			if err != nil || retried.BillingOrderID != "" || retried.Status != model.TaskStatusQueued || retried.ExecutionDiagnosticJSON != diagnostic {
+				t.Fatalf("retry = %+v, err = %v", retried, err)
+			}
+			var entries []model.CreditLedgerEntry
+			if err := db.Where("billing_order_id = ?", order.ID).Find(&entries).Error; err != nil || len(entries) != 1 || entries[0].Type != model.CreditLedgerRelease || entries[0].AccountID != model.PersonalCreditAccountID(order.UserID) {
+				t.Fatalf("ledger = %+v, err = %v", entries, err)
+			}
+		})
 	}
 }
 

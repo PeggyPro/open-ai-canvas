@@ -92,6 +92,9 @@ func run(ctx context.Context) error {
 	if err := svc.EnsureDefaultPromptTemplates(); err != nil {
 		return err
 	}
+	if _, err := svc.EnsureBundledEcommerceKnowledge(); err != nil {
+		return err
+	}
 	if err := svc.EnsureBuiltinProjectWorkflowTemplate(); err != nil {
 		return err
 	}
@@ -107,8 +110,22 @@ func run(ctx context.Context) error {
 	if err := ensureBuiltinWorkbenchCatalog(svc); err != nil {
 		return err
 	}
+	// Initialize the shipped domains and industry dictionary before accepting
+	// requests so a failed upgrade cannot serve an incomplete knowledge catalog.
+	if report, err := svc.EnsureBuiltinEcommerceKnowledge(); err != nil {
+		return fmt.Errorf("initialize builtin ecommerce knowledge: %w", err)
+	} else {
+		slog.Info("builtin ecommerce knowledge ready", "shipped", report.Shipped, "inserted", len(report.Inserted), "updated", len(report.Updated), "unchanged", report.Unchanged, "preservedLocal", len(report.PreservedLocal))
+	}
+	if report, err := svc.EnsureIndustryTaxonomyKnowledge(); err != nil {
+		return fmt.Errorf("initialize industry taxonomy knowledge: %w", err)
+	} else {
+		slog.Info("industry taxonomy ready", "shipped", report.Shipped, "inserted", report.Inserted, "installed", report.AlreadyInstalled)
+	}
+	// 旧存储迁移按失败关闭设计：解析或写入失败时不能写入完成标记，也不能继续对外
+	// 提供仍带 data: 内联媒体的旧数据，因此这里直接拒绝启动而不是降级运行。
 	if summary, err := svc.MigrateLegacyStorage(); err != nil {
-		slog.Warn("storage migration skipped after error", "error", err)
+		return fmt.Errorf("存储迁移失败，拒绝启动：%w", err)
 	} else if summary.Backup != "" {
 		slog.Info("storage migration completed", "tasks", summary.Tasks, "assets", summary.Assets, "projects", summary.Projects, "backup", summary.Backup)
 	}
@@ -127,6 +144,8 @@ func run(ctx context.Context) error {
 	registerSystemStatusRoutes(api, status)
 	handler.RegisterOAuthCallbackRoutes(r, svc)
 	handler.RegisterCanvasAPI(api, svc)
+	handler.RegisterSiteMetadataRoutes(r, svc)
+	handler.RegisterSiteIndexRoutes(r, svc)
 	r.NoRoute(handler.SystemProxyNoRouteHandler(svc))
 
 	listener, err := net.Listen("tcp", addr)
@@ -140,8 +159,9 @@ func run(ctx context.Context) error {
 	}
 	httpServer := &http.Server{Handler: r, ReadHeaderTimeout: 10 * time.Second}
 	svc.StartWorker()
-	// 启动后回填存量视频的播放副本转码（幂等，无待处理项即退出）。
-	go svc.BackfillPlaybackTranscodes()
+	// 启动后回填存量视频的播放副本转码（幂等，无待处理项即退出）。回填登记在后台
+	// Worker 中，随 ctx 取消、由 StopWorker 等待，panic 由 Worker 与回填自身恢复。
+	svc.BackfillPlaybackTranscodes(ctx)
 	// 启动后为本地存储中尺寸未知的存量视频补探测宽高（有界、幂等；对象存储视频在短剧投送时按需修复）。
 	go svc.BackfillVideoResourceDimensions(ctx)
 	status.markStarted()
@@ -229,7 +249,7 @@ func envDuration(key string, fallback time.Duration) (time.Duration, error) {
 	return parsed, nil
 }
 
-const corsAllowedHeaders = "Accept, Content-Type, Authorization, X-Requested-With, X-Canvas-Scene, X-Idempotency-Key, X-Canvas-Trace-ID, X-Canvas-Upstream-URL, X-Canvas-Upstream-Format, X-Canvas-Upstream-Base-URL"
+const corsAllowedHeaders = "Accept, Content-Type, Authorization, X-Requested-With, X-Canvas-Scene, X-Idempotency-Key, X-Canvas-Expected-User, X-Canvas-Trace-ID, X-Canvas-Upstream-URL, X-Canvas-Upstream-Format, X-Canvas-Upstream-Base-URL"
 
 const corsAllowedMethods = "GET, POST, PUT, PATCH, DELETE, OPTIONS"
 
@@ -243,16 +263,31 @@ func cors() (gin.HandlerFunc, error) {
 	if err != nil {
 		return nil, err
 	}
+	if policy.allowAny {
+		// 通配配置无法与凭证鉴权共存：回显任意 Origin 并允许携带 Cookie，等于把登录态交给任意站点。
+		// 这里保留通配的只读放开，但绝不下发 Access-Control-Allow-Credentials。
+		slog.Warn("CANVAS_CORS_ORIGINS 配置为 *：响应会回显任意 Origin 且不下发 Access-Control-Allow-Credentials；需要携带登录 Cookie 的前端必须改为明确的 Origin 列表")
+	}
 	return func(c *gin.Context) {
-		origin := strings.TrimSpace(c.GetHeader("Origin"))
-		if origin != "" && !allowedOriginWithPolicy(c, origin, policy) {
-			c.AbortWithStatusJSON(http.StatusForbidden, gin.H{"code": http.StatusForbidden, "data": nil, "msg": "不允许的跨域来源"})
-			return
-		}
-		if origin != "" {
-			c.Header("Access-Control-Allow-Origin", origin)
-			c.Header("Access-Control-Allow-Credentials", "true")
-			c.Header("Vary", "Origin, Access-Control-Request-Method, Access-Control-Request-Headers")
+		if isPublicCacheableResourceCORSRequest(c) {
+			// 匿名只读媒体签名接口不依赖 Cookie 鉴权；固定输出 ACAO:* 并省略 Vary: Origin，
+			// 使普通标签加载与带 Origin 的 fetch 共享同一份边缘缓存副本。
+			c.Header("Access-Control-Allow-Origin", "*")
+		} else {
+			origin := strings.TrimSpace(c.GetHeader("Origin"))
+			if origin != "" && !allowedOriginWithPolicy(c, origin, policy) {
+				c.AbortWithStatusJSON(http.StatusForbidden, gin.H{"code": http.StatusForbidden, "data": nil, "msg": "不允许的跨域来源"})
+				return
+			}
+			if origin != "" {
+				c.Header("Access-Control-Allow-Origin", origin)
+				// 凭证必须随具体 Origin 一并收紧：allowAny 时下发 Allow-Credentials 会让任意站点
+				// 用受害者 Cookie 读取响应，因此通配配置下只保留匿名读取。
+				if !policy.allowAny {
+					c.Header("Access-Control-Allow-Credentials", "true")
+				}
+				c.Header("Vary", "Origin, Access-Control-Request-Method, Access-Control-Request-Headers")
+			}
 		}
 		c.Header("Access-Control-Allow-Headers", corsAllowedHeaders)
 		c.Header("Access-Control-Expose-Headers", "X-Request-ID, X-Canvas-Trace-ID, X-Diagnostic-Bundle-ID, X-Diagnostic-Schema-Version")
@@ -264,6 +299,18 @@ func cors() (gin.HandlerFunc, error) {
 		}
 		c.Next()
 	}, nil
+}
+
+func isPublicCacheableResourceCORSRequest(c *gin.Context) bool {
+	if !strings.HasPrefix(c.Request.URL.Path, "/api/public/resources/") {
+		return false
+	}
+	switch c.Request.Method {
+	case http.MethodGet, http.MethodHead, http.MethodOptions:
+		return true
+	default:
+		return false
+	}
 }
 
 func allowedOrigin(c *gin.Context, origin string) bool {

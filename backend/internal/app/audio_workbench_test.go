@@ -153,6 +153,8 @@ func TestAudioWorkbenchAdmissionBillingAndDisable(t *testing.T) {
 	}
 	_, err = svc.WorkbenchTasks("user", WorkbenchKindAudio, false, 100)
 	assertClosed(err)
+	_, err = svc.WorkbenchTasksPage("user", WorkbenchKindAudio, 1, 10)
+	assertClosed(err)
 	_, err = svc.CreateWorkbenchTask("user", req, "", "")
 	assertClosed(err)
 	_, err = svc.CreateTask("user", CreateTaskRequest{Type: "canvas_audio", Prompt: "hello", Input: map[string]any{"mode": "audio", "metadata": map[string]any{"source": "workbench", "workbenchKind": "audio"}, "config": map[string]any{"model": "cosyvoice", "channelId": "channel"}}})
@@ -170,6 +172,39 @@ func TestAudioWorkbenchAdmissionBillingAndDisable(t *testing.T) {
 	var retained model.Task
 	if err := db.First(&retained, "id = ?", failed.ID).Error; err != nil || retained.ResultJSON != failed.ResultJSON {
 		t.Fatalf("disabling lost result: %v", err)
+	}
+}
+
+func TestAudioWorkbenchHistoryPageAndPersonalDeletion(t *testing.T) {
+	svc, db, _, _ := creationTestService(t)
+	features := platform.DefaultFeatureAvailability()
+	features.AudioWorkbenchEnabled = true
+	saveAdmissionFeatures(t, svc, features)
+	for _, row := range []model.Task{
+		{ID: "running", UserID: "user", Status: model.TaskStatusRunning},
+		{ID: "done", UserID: "user", Status: model.TaskStatusSucceeded},
+		{ID: "foreign", UserID: "other", Status: model.TaskStatusSucceeded},
+	} {
+		row.Type, row.WorkbenchKind, row.InputJSON = "canvas_audio", WorkbenchKindAudio, `{}`
+		if err := db.Create(&row).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	page, err := svc.WorkbenchTasksPage("user", WorkbenchKindAudio, 1, 10)
+	if err != nil || page.Total != 1 || len(page.Active) != 1 || page.Active[0].ID != "running" || len(page.Items) != 1 || page.Items[0].ID != "done" {
+		t.Fatalf("page = %+v, err = %v", page, err)
+	}
+	for _, id := range []string{"running", "foreign"} {
+		if err := svc.DeleteTask("user", id); err == nil {
+			t.Fatalf("unexpectedly deleted %s", id)
+		}
+	}
+	if err := svc.DeleteTask("user", "done"); err != nil {
+		t.Fatal(err)
+	}
+	page, err = svc.WorkbenchTasksPage("user", WorkbenchKindAudio, 1, 10)
+	if err != nil || page.Total != 0 || page.Items == nil || len(page.Items) != 0 || len(page.Active) != 1 {
+		t.Fatalf("page after deletion = %+v, err = %v", page, err)
 	}
 }
 
