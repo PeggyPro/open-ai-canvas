@@ -1,8 +1,18 @@
 package skills
 
-import "yingce/backend/internal/repository"
+import (
+	"slices"
+	"yingce/backend/internal/model"
+	"yingce/backend/internal/repository"
+)
 
-var retiredBuiltinSkillIDs = map[repository.BuiltinSkillOrigin][]string{
+func isLegacyBuiltin(skill model.Skill) bool {
+	origin := repository.BuiltinSkillOrigin{Owner: skill.OwnerID, Source: skill.Source}
+	return skill.SourceType == "builtin" && slices.Contains(legacyBuiltinSkillIDs[origin], skill.ID)
+}
+
+// 仅允许原 ID、来源及所有者均匹配的经典内置包恢复展示。
+var legacyBuiltinSkillIDs = map[repository.BuiltinSkillOrigin][]string{
 	{Owner: "yingce-system", Source: 3}:   {"yingce-image-layer-split", "yingce-image-annotation", "yingce-image-editing", "yingshi-drama-workshop"},
 	{Owner: "yingce-official", Source: 1}: {"doubao-audio-prompt"},
 	{Owner: "community-itswyatt-k", Source: 3}: {

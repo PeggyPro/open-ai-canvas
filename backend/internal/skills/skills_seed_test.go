@@ -33,6 +33,21 @@ func TestCuratedSkillsSeedOfflineAndPreserveCatalogState(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	const legacyCount = 72
+	total := int64(len(entries) + 1 + legacyCount)
+	var legacyRows []model.Skill
+	if err := db.Where("source_type = ? AND id <> ?", "builtin", "yingce-short-drama-workflow").Find(&legacyRows).Error; err != nil || len(legacyRows) != legacyCount {
+		t.Fatalf("legacy rows = %d, err = %v", len(legacyRows), err)
+	}
+	for _, row := range legacyRows {
+		if !isLegacyBuiltin(row) || row.Status != model.SkillStatusEnabled || row.CurrentVersionID == "" || row.AutoUpdate || row.FileCount < 1 {
+			t.Fatalf("invalid classic package: %s", row.ID)
+		}
+	}
+	card, err := svc.SkillPackageFile("owner", "yingshi-drama-workshop", "影视剧作工坊-08-运镜设计/moves/02-静帧暗示与组合运镜.md")
+	if err != nil || card.Content == "" || card.Binary {
+		t.Fatalf("classic camera guide is not readable: %v", err)
+	}
 	for _, entry := range entries {
 		skill, err := svc.repo.Skill(entry.Key)
 		if err != nil || skill.SourceType != "github" || !skill.AutoUpdate || skill.Name != entry.Name || skill.Description != entry.Description || skill.SourceURL != "https://github.com/"+entry.Repo || skill.SourceCommit != entry.Commit || skill.SourceRef != entry.Ref || skill.SourceSubdir != entry.Subdir {
@@ -65,10 +80,10 @@ func TestCuratedSkillsSeedOfflineAndPreserveCatalogState(t *testing.T) {
 		t.Fatal(err)
 	}
 	var versions, active int64
-	if err := db.Model(&model.SkillVersion{}).Count(&versions).Error; err != nil || versions != int64(len(entries)) {
+	if err := db.Model(&model.SkillVersion{}).Count(&versions).Error; err != nil || versions != total-1 {
 		t.Fatalf("unexpected versions after second boot: %d %v", versions, err)
 	}
-	if err := db.Model(&model.Skill{}).Where("status = 1").Count(&active).Error; err != nil || active != int64(len(entries)-1) {
+	if err := db.Model(&model.Skill{}).Where("status = 1").Count(&active).Error; err != nil || active != total-2 {
 		t.Fatalf("deleted or disabled seeds returned: %d %v", active, err)
 	}
 }
@@ -160,7 +175,7 @@ func TestBuiltinPackagesShipReferencedCards(t *testing.T) {
 	}
 }
 
-func TestRetireOnlyUnmodifiedLegacyBuiltinSkillsOnce(t *testing.T) {
+func TestRestoreLegacyBuiltinSkillsOnceAndPreserveExistingState(t *testing.T) {
 	svc, db := newCatalogTest(t)
 	const retiredID, author = "16000000000081", "community-itswyatt-k"
 	const body = "# 旧版短剧手册\n\n旧版分镜制作要求。"
@@ -201,6 +216,17 @@ func TestRetireOnlyUnmodifiedLegacyBuiltinSkillsOnce(t *testing.T) {
 	if _, err := svc.AdminSetSkillEnabled(admin, "16000000000087", false); err != nil {
 		t.Fatal(err)
 	}
+	// 模拟上游已执行过旧目录退役，包含后续改动、私有条目与不同来源的同名 ID。
+	if err := db.Create(&model.SystemSetting{Key: "skills.retired-pre-curated-catalog-v1", ValueJSON: "true"}).Error; err != nil {
+		t.Fatal(err)
+	}
+	for _, skill := range legacy {
+		if skill.ID != "16000000000087" && skill.ID != "user-custom-package" {
+			if err := svc.repo.UpdateSkillStatus(skill.ID, model.SkillStatusRetired); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
 	state := model.UserSkillState{ID: "test-state", UserID: "reader", SkillID: retiredID, Added: true, Liked: true, InstalledVersionID: old.CurrentVersionID}
 	if err := db.Create(&state).Error; err != nil {
 		t.Fatal(err)
@@ -210,16 +236,27 @@ func TestRetireOnlyUnmodifiedLegacyBuiltinSkillsOnce(t *testing.T) {
 	}
 	for _, skill := range legacy {
 		current, err := svc.repo.SkillAnyStatus(skill.ID)
-		expected := model.SkillStatusEnabled
+		expected := model.SkillStatusRetired
 		switch skill.ID {
-		case retiredID, "doubao-audio-prompt", "16000000000088":
-			expected = model.SkillStatusRetired
+		case retiredID, "doubao-audio-prompt", "user-custom-package":
+			expected = model.SkillStatusEnabled
 		case "16000000000087":
 			expected = model.SkillStatusDisabled
 		}
-		if err != nil || current.Status != expected {
-			t.Fatalf("unexpected retirement of %s: %#v %v", skill.ID, current, err)
+		if err != nil || current.Status != expected || current.IsPrivate != skill.IsPrivate || current.Instruction != body || current.Name != "旧版短剧手册" {
+			t.Fatalf("unexpected changes to %s: %#v %v", skill.ID, current, err)
 		}
+	}
+	published, err := svc.Skills("fresh", SkillListRequest{Scope: "public", Search: "旧版短剧手册"})
+	if err != nil || !slices.ContainsFunc(published.Skills, func(item SkillItem) bool { return item.SkillID == retiredID && item.VersionID == old.CurrentVersionID }) {
+		t.Fatalf("original version was not restored in the public catalog: %v", err)
+	}
+	// 恢复只执行一次。之后沿用保留状态时，旧项目、安装关系与可见性仍按原规则工作。
+	if err := svc.repo.UpdateSkillStatus(retiredID, model.SkillStatusRetired); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.EnsureBuiltinSkills(); err != nil {
+		t.Fatal(err)
 	}
 	var saved model.UserSkillState
 	if err := db.First(&saved, "id = ?", state.ID).Error; err != nil {
@@ -240,7 +277,7 @@ func TestRetireOnlyUnmodifiedLegacyBuiltinSkillsOnce(t *testing.T) {
 		userID, scope string
 		found         bool
 	}{{"reader", "mine", true}, {"reader", "favorites", true}, {"reader", "public", false}, {"fresh", "public", false}, {"fresh", "mine", false}, {"reader", "available", true}, {"fresh", "available", false}} {
-		list, err := svc.Skills(check.userID, SkillListRequest{Scope: check.scope, PageSize: 100})
+		list, err := svc.Skills(check.userID, SkillListRequest{Scope: check.scope, Search: "旧版短剧手册", PageSize: 80})
 		if err != nil || slices.ContainsFunc(list.Skills, func(item SkillItem) bool { return item.SkillID == retiredID }) != check.found {
 			t.Fatalf("%s / %s visibility should be %v: %v", check.userID, check.scope, check.found, err)
 		}
@@ -266,7 +303,7 @@ func TestRetireOnlyUnmodifiedLegacyBuiltinSkillsOnce(t *testing.T) {
 		t.Fatalf("retired skill exposed in market: %v", err)
 	}
 	retired, err := svc.AdminSkills(admin, AdminSkillListRequest{Status: "retired"})
-	if err != nil || retired.Total != 3 {
+	if err != nil || retired.Total != 7 {
 		t.Fatalf("retired admin filter: %+v, %v", retired, err)
 	}
 	if _, err := svc.AdminSetSkillEnabled(admin, retiredID, false); err != nil {
@@ -281,7 +318,7 @@ func TestRetireOnlyUnmodifiedLegacyBuiltinSkillsOnce(t *testing.T) {
 	if err := svc.EnsureBuiltinSkills(); err != nil {
 		t.Fatal(err)
 	}
-	republished, err := svc.Skills("fresh", SkillListRequest{Scope: "public", PageSize: 100})
+	republished, err := svc.Skills("fresh", SkillListRequest{Scope: "public", Search: "旧版短剧手册", PageSize: 80})
 	if err != nil || !slices.ContainsFunc(republished.Skills, func(item SkillItem) bool { return item.SkillID == retiredID }) {
 		t.Fatalf("administrator's decision to republish was lost: %v", err)
 	}

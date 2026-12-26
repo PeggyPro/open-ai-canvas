@@ -1,1 +1,3 @@
 *.sh text eol=lf
+# Keep the original workshop script bundle byte-identical on Windows.
+backend/builtin/影视剧作工坊/**/*.py text eol=lf

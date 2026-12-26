@@ -15,14 +15,15 @@ type BuiltinSkillOrigin struct {
 	Source int
 }
 
-func (r *Repository) RetireBuiltinSkillCatalog(key string, idsByOwner map[BuiltinSkillOrigin][]string) error {
+// RestoreBuiltinSkillCatalog 仅恢复旧版自动退役的公开包；保留手动下架、私有和编辑状态。
+func (r *Repository) RestoreBuiltinSkillCatalog(key string, idsByOwner map[BuiltinSkillOrigin][]string) error {
 	return r.db.Transaction(func(tx *gorm.DB) error {
 		marker := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&model.SystemSetting{Key: key, ValueJSON: "true", UpdatedBy: "yingce-system"})
 		if marker.Error != nil || marker.RowsAffected == 0 {
 			return marker.Error
 		}
 		for origin, ids := range idsByOwner {
-			if err := tx.Model(&model.Skill{}).Where("id IN ? AND owner_id = ? AND source = ? AND source_type = 'builtin' AND status = ? AND admin_info_edited_at IS NULL AND admin_content_edited_at IS NULL", ids, origin.Owner, origin.Source, model.SkillStatusEnabled).UpdateColumn("status", model.SkillStatusRetired).Error; err != nil {
+			if err := tx.Model(&model.Skill{}).Where("id IN ? AND owner_id = ? AND source = ? AND source_type = 'builtin' AND status = ? AND is_private = ? AND admin_info_edited_at IS NULL AND admin_content_edited_at IS NULL", ids, origin.Owner, origin.Source, model.SkillStatusRetired, false).UpdateColumn("status", model.SkillStatusEnabled).Error; err != nil {
 				return err
 			}
 		}

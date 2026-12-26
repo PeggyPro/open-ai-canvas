@@ -105,7 +105,11 @@ func (s *Service) EnsureBuiltinSkills() error {
 			}
 			continue
 		}
-		if current.OwnerID != item.skill.OwnerID || current.Source != item.skill.Source || current.SourceType != item.skill.SourceType {
+		if current.IsPrivate || current.OwnerID != item.skill.OwnerID || current.Source != item.skill.Source || current.SourceType != item.skill.SourceType {
+			continue
+		}
+		// 旧项目可能还在引用安装时的文件路径，已入库的经典包不覆盖正文、展示信息或版本。
+		if isLegacyBuiltin(item.skill) && (current.CurrentVersionID != "" || current.AdminContentEditedAt != nil) {
 			continue
 		}
 		if current.AdminInfoEditedAt == nil && current.ShowcaseMediaJSON != item.skill.ShowcaseMediaJSON {
@@ -134,7 +138,7 @@ func (s *Service) EnsureBuiltinSkills() error {
 			return fmt.Errorf("同步内置技能 %s 文件包失败: %w", item.skill.ID, err)
 		}
 	}
-	return s.repo.RetireBuiltinSkillCatalog("skills.retired-pre-curated-catalog-v1", retiredBuiltinSkillIDs)
+	return s.repo.RestoreBuiltinSkillCatalog("skills.restored-pre-curated-catalog-v1", legacyBuiltinSkillIDs)
 }
 
 func (s *Service) createSeedSkill(item builtinSkillPackage) error {
@@ -223,8 +227,17 @@ func loadBuiltinSkillPackages(tombstones interface {
 	if err != nil {
 		return nil, err
 	}
+	seen := make(map[string]bool, len(packages))
 	for index := range packages {
 		skill := &packages[index].skill
+		if seen[skill.ID] {
+			return nil, fmt.Errorf("内置技能 ID 重复: %s", skill.ID)
+		}
+		seen[skill.ID] = true
+		// 经典包的示例图和视频来自各自的 SKILL.md，不套用新版精选封面。
+		if isLegacyBuiltin(*skill) {
+			continue
+		}
 		cover, ok := covers[skill.ID]
 		if !ok {
 			return nil, fmt.Errorf("内置技能 %s 缺少展示图", skill.ID)

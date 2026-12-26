@@ -17,15 +17,30 @@ func TestBuiltinCoversAppearInCatalogAndSurviveAdminEdits(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	list, err := svc.Skills("owner", SkillListRequest{Scope: "public", PageSize: 100})
-	if err != nil || len(list.Skills) == 0 {
-		t.Fatalf("public catalog: %#v, %v", list, err)
-	}
-	for _, item := range list.Skills {
-		want := SkillShowcaseMedia{Type: "image", ShowcaseURL: covers[item.SkillID]}
-		if want.ShowcaseURL == "" || !slices.Equal(item.ShowcaseMedia, []SkillShowcaseMedia{want}) {
-			t.Fatalf("%s catalog media = %#v, want %#v", item.SkillID, item.ShowcaseMedia, want)
+	// 公开目录超过一页：遍历所有页，逐项确认精选封面没有被旧包示例覆盖。
+	seen := map[string]bool{}
+	for page := 1; ; page++ {
+		list, err := svc.Skills("owner", SkillListRequest{Scope: "public", Page: page, PageSize: 80})
+		if err != nil || len(list.Skills) == 0 {
+			t.Fatalf("public catalog page %d: %v", page, err)
 		}
+		for _, item := range list.Skills {
+			cover, listed := covers[item.SkillID]
+			if !listed {
+				continue
+			}
+			want := SkillShowcaseMedia{Type: "image", ShowcaseURL: cover}
+			if cover == "" || !slices.Equal(item.ShowcaseMedia, []SkillShowcaseMedia{want}) {
+				t.Fatalf("%s catalog media = %#v, want %#v", item.SkillID, item.ShowcaseMedia, want)
+			}
+			seen[item.SkillID] = true
+		}
+		if !list.HasMore {
+			break
+		}
+	}
+	if len(seen) != len(covers) {
+		t.Fatalf("matched %d of %d covers", len(seen), len(covers))
 	}
 	admin, err := svc.repo.User("owner")
 	if err != nil {
