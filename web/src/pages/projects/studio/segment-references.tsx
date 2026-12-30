@@ -69,6 +69,7 @@ export function ReferenceBoard({
         setPreview(image);
     };
     const { request } = segment;
+    const usesTrack = request.dialogueMode === "fixed" || request.dialogueMode === "silent";
     const ids = request.references.filter((ref) => ref.castId).map((ref) => ref.castId);
     const images = request.references.filter((ref) => !ref.castId && ref.resourceId).map((ref) => ({ resourceId: ref.resourceId!, name: ref.name }));
     const refsById = new Map(request.references.filter((ref) => ref.castId).map((ref) => [ref.castId, ref]));
@@ -152,6 +153,7 @@ export function ReferenceBoard({
     const voiceControls = (cast: DramaCast) => {
         const character = cast.parentId ? castById.get(cast.parentId) : cast;
         if (!character || character.kind !== "character") return null;
+        if (usesTrack) return null;
         const selected = selectedVoices.includes(character.id);
         const audio = request.audioReferences?.find((voice) => voice.castId === character.id);
         return (
@@ -403,7 +405,9 @@ export function ReferenceBoard({
                                 <Button size="small" type="text" disabled={busy || index <= 0} aria-label={`提前${KIND_LABEL[kind]}分组`} icon={<ArrowUp className="size-3.5" />} onClick={() => moveGroup(kind, -1)} />
                                 <Button size="small" type="text" disabled={busy || index < 0 || index === activeKinds.length - 1} aria-label={`后移${KIND_LABEL[kind]}分组`} icon={<ArrowDown className="size-3.5" />} onClick={() => moveGroup(kind, 1)} />
                             </div>
-                            {kind === "character" ? (
+                            {kind === "character" && usesTrack ? (
+                                <small className="drama-sdx-hint">本段已采用{request.dialogueMode === "fixed" ? "固定配音" : "静音轨"}，无需附加角色参考样音。</small>
+                            ) : kind === "character" ? (
                                 <div className="drama-sdx-assets-foot">
                                     <small>
                                         音色 {selectedVoices.length}/{audioLimit} · {segment.audioReferenceMode === "custom" ? "手动选择" : "按对白自动开启"} · {audioLimit ? `当前模型音色不可多于 ${audioLimit} 个` : "当前模型不支持参考音色"}
@@ -411,7 +415,7 @@ export function ReferenceBoard({
                                     {voiceActions}
                                 </div>
                             ) : null}
-                            {kind === "character" && selectedVoices.length > audioLimit ? <p className="drama-sdx-hint is-error">已选音色超过模型上限，请在人物卡片下关闭部分音色后保存。</p> : null}
+                            {kind === "character" && !usesTrack && selectedVoices.length > audioLimit ? <p className="drama-sdx-hint is-error">已选音色超过模型上限，请在人物卡片下关闭部分音色后保存。</p> : null}
                             {group.length ? <div className="drama-sdx-assets">{group.map(renderCast)}</div> : <p className="drama-sdx-hint">暂无{KIND_LABEL[kind]}参考，可在项目资产窗口中搜索添加。</p>}
                         </section>
                     );

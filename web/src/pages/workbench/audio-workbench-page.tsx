@@ -1,17 +1,19 @@
 import { useEffect, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { App, Button, Form, Input, InputNumber, Popconfirm, Select, Spin } from "antd";
+import { App, AutoComplete, Button, Form, Input, InputNumber, Popconfirm, Select, Spin } from "antd";
 import { AudioLines, Copy, Download, RefreshCw, RotateCcw, Square, Trash2 } from "lucide-react";
 import { ModelPicker } from "@/components/model-picker";
 import { PageHeader, PaginationBar, WorkspacePage } from "@/components/layout/workspace-page";
 import { Callout } from "@/components/ui/product/callout/callout";
 import { openAIAudioFormatOptions, normalizeAudioFormatValue } from "@/lib/audio-generation";
+import { workspaceTeamId } from "@/lib/workspace-routes";
 import { cancelGenerationTask, deleteGenerationTask, queryGenerationTask, retryGenerationTask, type GenerationTask } from "@/services/api/task-center";
+import { getVoiceStudioCatalog } from "@/services/api/voice-studio";
 import { createWorkbenchTask, listWorkbenchTaskPage } from "@/services/api/workbench";
 import { downloadBrowserMedia } from "@/services/browser-download";
-import { modelOptionName, selectableModelsByCapability, useConfigStore, useEffectiveConfig } from "@/stores/use-config-store";
+import { modelOptionName, resolveModelChannel, selectableModelsByCapability, useConfigStore, useEffectiveConfig } from "@/stores/use-config-store";
 import { useUserStore } from "@/stores/use-user-store";
-import { audioWorkbenchGenerationDurationMs, audioWorkbenchOutput, audioWorkbenchRequest, audioWorkbenchSnapshot, formatAudioWorkbenchGenerationDuration, isSpeechWorkbenchModel } from "./audio-workbench";
+import { audioWorkbenchGenerationDurationMs, audioWorkbenchOutput, audioWorkbenchRequest, audioWorkbenchSnapshot, audioWorkbenchTextLimit, formatAudioWorkbenchGenerationDuration, indexVoiceOptions, isSpeechWorkbenchModel } from "./audio-workbench";
 import { isActiveWorkbenchTask } from "./workbench-batches";
 
 const errorText = (error: unknown) => (error instanceof Error ? error.message : "操作失败，请稍后重试");
@@ -282,6 +284,23 @@ export default function AudioWorkbenchPage() {
     const [historyPage, setHistoryPage] = useState(1);
     const models = selectableModelsByCapability(config, "audio").filter((model) => isSpeechWorkbenchModel(config, model));
     const selectedModel = models.includes(config.audioModel) ? config.audioModel : models[0] || "";
+    const indexTTS = modelOptionName(selectedModel) === "indextts2";
+    const admin = useUserStore((state) => state.user?.role === "admin");
+    const canListVoices = indexTTS && enabled && admin && Boolean(userId) && !workspaceTeamId;
+    const catalog = useQuery({
+        queryKey: ["voice-studio", userId],
+        queryFn: ({ signal }) => getVoiceStudioCatalog(signal),
+        enabled: canListVoices,
+        retry: false,
+        refetchOnWindowFocus: false,
+    });
+    const voices = indexVoiceOptions(resolveModelChannel(config, selectedModel).id, canListVoices && !catalog.isError ? catalog.data : undefined);
+    // 本机档案 ID 只用于所选渠道，避免切换模型后带到其他供应商。
+    const [selection, setSelection] = useState<{ userId: string; model: string; voice: string; manual?: boolean }>();
+    const activeSelection = selection?.userId === userId && selection.model === selectedModel ? selection : undefined;
+    const indexVoice = activeSelection?.voice ?? "";
+    // 手动输入时保留原文，只有点选档案或复用历史时才把 ID 显示为名称。
+    const selectedVoice = activeSelection?.manual ? undefined : voices.find((option) => option.value === indexVoice);
     const history = useQuery({
         queryKey: [...queryRoot(userId), "history", historyPage],
         queryFn: ({ signal }) => listWorkbenchTaskPage("audio", historyPage, HISTORY_PAGE_SIZE, signal),
@@ -304,7 +323,7 @@ export default function AudioWorkbenchPage() {
         setSubmitting(true);
         try {
             if (!models.includes(selectedModel)) throw new Error("请选择可用的语音合成模型");
-            const request = audioWorkbenchRequest(config, selectedModel, prompt);
+            const request = audioWorkbenchRequest(indexTTS ? { ...config, audioVoice: indexVoice } : config, selectedModel, prompt);
             await createWorkbenchTask(request);
             setHistoryPage(1);
             await queryClient.invalidateQueries({ queryKey: queryRoot(userId) });
@@ -318,11 +337,15 @@ export default function AudioWorkbenchPage() {
     const reuse = (task: GenerationTask) => {
         setPrompt(task.prompt);
         const snapshot = audioWorkbenchSnapshot(task);
-        updateConfig("audioVoice", snapshot.voice);
+        const model = models.find((value) => modelOptionName(value) === task.model || value === task.model);
+        if (task.model && modelOptionName(task.model) === "indextts2") {
+            if (model) setSelection({ userId, model, voice: snapshot.voice });
+        } else {
+            updateConfig("audioVoice", snapshot.voice);
+        }
         updateConfig("audioFormat", snapshot.format);
         updateConfig("audioSpeed", snapshot.speed);
         updateConfig("audioInstructions", snapshot.instructions);
-        const model = models.find((value) => modelOptionName(value) === task.model || value === task.model);
         if (model) updateConfig("audioModel", model);
         void message.success("已填入文本和参数，可编辑后生成");
     };
@@ -348,12 +371,27 @@ export default function AudioWorkbenchPage() {
                                 暂无可用的语音合成模型，请管理员启用音频模型并配置价格。
                             </Callout>
                         )}
-                        <Form.Item label="朗读文本" htmlFor="audio-workbench-prompt" required extra={`${Array.from(prompt).length} / 32000 字`}>
+                        <Form.Item label="朗读文本" htmlFor="audio-workbench-prompt" required extra={`${Array.from(prompt).length} / ${audioWorkbenchTextLimit(selectedModel)} 字`}>
                             <Input.TextArea id="audio-workbench-prompt" value={prompt} onChange={(event) => setPrompt(event.target.value)} autoSize={{ minRows: 7, maxRows: 18 }} placeholder="输入想要朗读的台词、旁白或文案……" />
                         </Form.Item>
-                        <Form.Item label="音色名称或 ID" htmlFor="audio-workbench-voice" extra="填写模型支持的音色；VoiceStudio 可填已保存的自定义音色名称或 ID。留空使用 alloy。">
-                            <Input id="audio-workbench-voice" value={config.audioVoice} onChange={(event) => updateConfig("audioVoice", event.target.value)} placeholder="alloy 或自定义音色 ID" />
-                        </Form.Item>
+                        {indexTTS ? (
+                            <Form.Item label="克隆音色名称或 ID" htmlFor="audio-workbench-voice" required extra="IndexTTS 需要参考人声。请使用 VoiceStudio 克隆档案，同名时填写 ID。">
+                                <AutoComplete<string>
+                                    id="audio-workbench-voice"
+                                    value={selectedVoice?.displayName ?? indexVoice}
+                                    options={voices}
+                                    allowClear
+                                    showSearch={{ filterOption: selectedVoice ? false : (input, option) => String(option?.label).toLowerCase().includes(input.toLowerCase()) }}
+                                    onChange={(voice = "") => setSelection({ userId, model: selectedModel, voice, manual: true })}
+                                    onSelect={(voice) => setSelection({ userId, model: selectedModel, voice })}
+                                    placeholder={voices.length ? "选择克隆音色或填写 ID" : "填写克隆音色名称或 ID"}
+                                />
+                            </Form.Item>
+                        ) : (
+                            <Form.Item label="音色名称或 ID" htmlFor="audio-workbench-voice" extra="填写模型支持的音色；VoiceStudio 可填已保存的自定义音色名称或 ID。留空使用 alloy。">
+                                <Input id="audio-workbench-voice" value={config.audioVoice} onChange={(event) => updateConfig("audioVoice", event.target.value)} placeholder="alloy 或自定义音色 ID" />
+                            </Form.Item>
+                        )}
                         <div className="grid grid-cols-2 gap-3">
                             <Form.Item label="输出格式" htmlFor="audio-workbench-format">
                                 <Select id="audio-workbench-format" value={normalizeAudioFormatValue(config.audioFormat)} options={openAIAudioFormatOptions} onChange={(value) => updateConfig("audioFormat", value)} />
@@ -370,7 +408,7 @@ export default function AudioWorkbenchPage() {
                                 />
                             </Form.Item>
                         </div>
-                        <Form.Item label="朗读指令（可选）" htmlFor="audio-workbench-instructions" extra="例如温柔、舒缓地朗读；是否生效取决于所选模型。">
+                        <Form.Item label={indexTTS ? "情绪描述（可选）" : "朗读指令（可选）"} htmlFor="audio-workbench-instructions" extra={indexTTS ? "如疑惑、悲伤或开心。留空沿用参考人声。" : "例如温柔、舒缓地朗读；是否生效取决于所选模型。"}>
                             <Input.TextArea
                                 id="audio-workbench-instructions"
                                 value={config.audioInstructions}

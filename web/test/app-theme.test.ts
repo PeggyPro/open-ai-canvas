@@ -1,3 +1,4 @@
+import { theme as antdTheme } from "antd";
 import { describe, expect, test } from "bun:test";
 
 import { getAntThemeConfig, getWorkspaceAntThemeConfig } from "../src/lib/app-theme";
@@ -6,6 +7,16 @@ import { getIsolatedAdminAntTheme } from "../src/pages/admin/theme/admin-ant-the
 
 describe("shared action colors and focus feedback", () => {
     for (const dark of [false, true]) {
+        test(`text color defaults to Ant Design unless the skin supplies one in ${dark ? "dark" : "light"} mode`, () => {
+            const classic = getAntThemeConfig(dark, DEFAULT_CLASSIC_SKIN);
+            const defaults = antdTheme.getDesignToken({ algorithm: classic.algorithm });
+            expect(antdTheme.getDesignToken(classic).colorText).toBe(defaults.colorText);
+
+            const skin = duplicateSkinDefinition(DEFAULT_CLASSIC_SKIN, ["classic"]);
+            skin.tokens[dark ? "dark" : "light"].text = "#56789a";
+            expect(antdTheme.getDesignToken(getAntThemeConfig(dark, skin)).colorText).toBe("#56789a");
+        });
+
         test(`classic solid tokens remain monochrome beneath the button fill adapter in ${dark ? "dark" : "light"} mode`, () => {
             const product = getAntThemeConfig(dark, DEFAULT_CLASSIC_SKIN);
             const admin = getIsolatedAdminAntTheme(dark, DEFAULT_CLASSIC_SKIN);

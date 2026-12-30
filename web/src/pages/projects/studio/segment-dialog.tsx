@@ -8,6 +8,7 @@ import { AppModal } from "@/components/ui/product/app-modal";
 import { TRANSITION_LABEL } from "@/lib/drama/storyboard";
 import type { DramaCast, DramaEpisodeDetail, DramaModelChoice, DramaSegment, DramaSegmentReferencePatch, DramaShot, DramaShotPatch, DramaTake, DramaTransition } from "@/services/api/drama";
 import { ReferenceBoard } from "./segment-references";
+import { SegmentDialogueButton } from "./segment-dialogue";
 import { SegmentPromptRewrite } from "./segment-prompt-rewrite";
 import { dramaChoiceKey, dramaVideoResolutionValue } from "@/lib/drama/model-choice";
 import { formatVideoResolutionLabel } from "@/lib/video-generation-options";
@@ -198,6 +199,16 @@ export function SegmentDialog({
                                 onWritePrompt={() => onWritePrompt(segment)}
                                 onViewEpisode={onClose}
                             />
+                            <section className="drama-sdx-section" aria-label="本段声音">
+                                <div className="drama-sdx-section-head">
+                                    <strong>本段声音</strong>
+                                    <small>
+                                        {segment.request.dialogueMode === "fixed" ? "本段使用已确认的角色配音" : segment.request.dialogueMode === "silent" ? "本段静音，保留画面" : "沿用模型默认设置，可用 VoiceStudio 逐句录制"}
+                                        {segment.videoStatus === "stale" && segment.videoResourceId ? " · 需重新生成视频" : ""}
+                                    </small>
+                                    <SegmentDialogueButton projectId={detail.episode.projectId} episodeId={detail.episode.id} segment={segment} castById={castById} busy={busy} />
+                                </div>
+                            </section>
                             <ReferenceBoard projectId={detail.episode.projectId} segment={segment} shots={shots} castById={castById} busy={busy} onSave={(patch) => onSaveReferences(segment, patch)} onOpenCast={onOpenCast} onOpenAssets={onOpenAssets} />
                             <SegmentPrompt
                                 segment={segment}
@@ -443,6 +454,7 @@ type ReceiptRow = { tone: "ok" | "warn" | "info"; label: string; value: ReactNod
 /** 生成依据回执：本段实际会发送什么、按什么方式生成；与提交时同一函数计算。 */
 function SegmentReceipt({ segment }: { segment: DramaSegment }) {
     const { request } = segment;
+    const localH3 = segment.videoModel?.modelKey === "h3-action";
     const references = request.references.length;
     const sent = request.references.filter((ref) => ref.sent).length;
     const independent = !request.firstFrameResourceId && !request.firstFramePending;
@@ -460,7 +472,20 @@ function SegmentReceipt({ segment }: { segment: DramaSegment }) {
                   label: "画面",
                   value: request.resolution ? `${request.aspectRatio}（按 ${request.resolution} 出片）` : request.size ? request.aspectRatio : `${request.aspectRatio}（所选模型给不出这个画幅）`,
               },
-              { tone: request.generateAudio ? "ok" : "warn", label: "声音", value: request.generateAudio ? "模型同步生成对白与音效" : "所选模型不出声，本段视频没有对白与音效" },
+              {
+                  tone: request.dialogueMode === "fixed" || request.dialogueMode === "silent" || request.generateAudio || localH3 ? "ok" : "warn",
+                  label: "声音",
+                  value:
+                      request.dialogueMode === "fixed"
+                          ? "已锁定本段角色配音，H3 跟随对白"
+                          : request.dialogueMode === "silent"
+                            ? "本段静音"
+                            : localH3
+                              ? "沿用 H3 原声，可在「逐句配音」应用对白"
+                              : request.generateAudio
+                                ? "模型同步生成对白与音效"
+                                : "所选模型不出声，本段视频没有对白与音效",
+              },
           ]
         : [];
     const rows: ReceiptRow[] = [

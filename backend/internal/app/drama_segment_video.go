@@ -192,6 +192,17 @@ func (preparation dramaSegmentPreparation) prepare(settings DramaSettings, draft
 		return request, nil, nil, err
 	}
 	header := []string{production.SegmentSoundDirection(request.GenerateAudio, settings.SoundMode)}
+	dialogue, err := parseSegmentDialogue(segment.DialogueJSON)
+	if err != nil {
+		return request, nil, nil, err
+	}
+	if dialogue.Mode != "native" {
+		request.DialogueMode, request.DialogueTrackResourceID = dialogue.Mode, dialogue.TrackResourceID
+		header[0] = "成品对白由 <Audio 1> 提供。按台词和角色匹配口型，听者保持闭口，画外音不对口型。"
+		if dialogue.Mode == "silent" {
+			header[0] = "本段采用静音轨，人物不说话。"
+		}
+	}
 	if draft.input.WorldDirection != "" {
 		header = append(header, "【作品世界锚卡】\n"+draft.input.WorldDirection)
 	}
@@ -386,6 +397,13 @@ func (preparation dramaSegmentPreparation) attachSegmentReferences(settings Dram
 }
 
 func (preparation dramaSegmentPreparation) attachSegmentAudio(profile dramaVideoProfile, draft dramaSegmentDraft, segment model.DramaSegment, casts map[string]model.DramaCast, request *DramaSegmentRequest, header []string, hasImageRefs bool) ([]any, []string, error) {
+	if request.DialogueMode != "" {
+		if err := preparation.validateDialogueTrack(profile, draft, segment, request); err != nil {
+			request.Warning = err.Error()
+			return nil, nil, err
+		}
+		return nil, header, nil
+	}
 	audios, err := preparation.audioReferences(request, profile, draft.shots, casts, hasImageRefs, segment.AudioCastIDsJSON)
 	if err != nil {
 		return nil, nil, fmt.Errorf("prepare segment %d audio references: %w", segment.SegmentIndex, err)
@@ -684,6 +702,9 @@ func (request DramaSegmentRequest) bindVideoReferences(metadata map[string]any) 
 }
 
 func (request DramaSegmentRequest) submissionPrompt(segment model.DramaSegment, metadata map[string]any) string {
+	if request.DialogueMode != "" {
+		metadata[dramaDialogueTrackKey] = request.DialogueTrackResourceID
+	}
 	body := firstNonEmpty(segment.VideoPromptOverride, segment.VideoPrompt)
 	return strings.TrimSpace(request.bindVideoReferences(metadata) + "\n\n" + body)
 }

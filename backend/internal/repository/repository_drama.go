@@ -251,7 +251,7 @@ func (r *Repository) DeleteDramaEpisode(projectID, episodeID string, releaseChap
 			}
 		}
 		segments := tx.Model(&model.DramaSegment{}).Select("id").Where("episode_id = ?", episode.ID)
-		if err := tx.Where("project_id = ? AND ((kind = ? AND owner_id IN (?)) OR (kind = ? AND owner_id = ?))", projectID, "video", segments, "final", episode.ID).Delete(&model.DramaTake{}).Error; err != nil {
+		if err := tx.Where("project_id = ? AND ((kind IN ? AND owner_id IN (?)) OR (kind = ? AND owner_id = ?))", projectID, []string{"video", "dialogue", "dialogue_track"}, segments, "final", episode.ID).Delete(&model.DramaTake{}).Error; err != nil {
 			return err
 		}
 		if err := tx.Where("project_id = ? AND episode_id = ?", projectID, episode.ID).Delete(&model.DramaJob{}).Error; err != nil {
@@ -1251,6 +1251,32 @@ func (r *Repository) DramaSegments(episodeID string) ([]model.DramaSegment, erro
 }
 
 var ErrDramaSegmentEditConflict = errors.New("drama segment changed while editing")
+
+// 试音只记录干声。采用或撤销音轨才使现有视频和依赖它的续拍过期。
+func (r *Repository) SaveDramaDialogue(segment model.DramaSegment, data string, take *model.DramaTake, apply bool) error {
+	return r.Transaction(func(repo *Repository) error {
+		var current model.DramaSegment
+		if err := repo.db.Clauses(clause.Locking{Strength: "UPDATE"}).First(&current, "id = ? AND project_id = ? AND episode_id = ?", segment.ID, segment.ProjectID, segment.EpisodeID).Error; err != nil {
+			return err
+		}
+		if current.Revision != segment.Revision || current.DialogueJSON != segment.DialogueJSON ||
+			current.VideoStatus == model.DramaMediaRunning || current.VideoStatus == model.DramaMediaQueued ||
+			current.PromptStatus == model.DramaMediaRunning || current.PromptStatus == model.DramaMediaQueued {
+			return ErrDramaSegmentEditConflict
+		}
+		if take != nil {
+			if err := repo.CreateDramaTake(take); err != nil {
+				return err
+			}
+		}
+		fields := map[string]any{"dialogue_json": data}
+		if apply {
+			return invalidateDramaSegment(repo.db, current, fields, false)
+		}
+		fields["revision"] = gorm.Expr("revision + 1")
+		return repo.db.Model(&current).Updates(fields).Error
+	})
+}
 
 // SaveDramaSegmentEdits 原子保存参考选择与按其身份换号的正文，拒绝覆盖计算换号后发生的并发编辑。
 func (r *Repository) SaveDramaSegmentEdits(segment model.DramaSegment, fields map[string]any) error {

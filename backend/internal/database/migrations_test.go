@@ -18,6 +18,33 @@ func createUnrelatedUpgradeTables(t *testing.T, db *gorm.DB) {
 	}
 }
 
+func TestDramaDialogueMigrationKeepsProduction(t *testing.T) {
+	db, err := Open(Config{Driver: "sqlite", DSN: "file:dialogue-migration?mode=memory&cache=shared"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Exec("CREATE TABLE drama_segments (id TEXT PRIMARY KEY, video_resource_id TEXT, revision INTEGER)").Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Exec("INSERT INTO drama_segments VALUES ('kept', 'original', 7)").Error; err != nil {
+		t.Fatal(err)
+	}
+	for _, migration := range schemaMigrations {
+		if migration.version != 132 {
+			continue
+		}
+		for attempt := 0; attempt < 2; attempt++ {
+			if err := migration.apply(db); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	var kept int64
+	if err := db.Table("drama_segments").Where("id = 'kept' AND video_resource_id = 'original' AND revision = 7 AND dialogue_json IS NULL").Count(&kept).Error; err != nil || kept != 1 {
+		t.Fatalf("existing segment was not preserved: %d %v", kept, err)
+	}
+}
+
 func TestCurrentSchemaVersionMatchesMigrationPlan(t *testing.T) {
 	if len(schemaMigrations) == 0 {
 		t.Fatal("migration plan is empty")

@@ -250,6 +250,24 @@ func registerDramaRoutes(r *gin.RouterGroup, svc *service.Service) {
 		}
 		return svc.RequestDramaSegmentPrompts(userID, c.Param("id"), c.Param("episodeId"), req)
 	}))
+	r.GET("/dramas/:id/episodes/:episodeId/segments/:index/dialogue", dramaRoute(svc, 0, func(c *gin.Context, userID string) (any, error) {
+		index, err := dramaSegmentIndex(c)
+		if err != nil {
+			return nil, err
+		}
+		return svc.GetDramaDialogue(userID, c.Param("id"), c.Param("episodeId"), index)
+	}))
+	r.POST("/dramas/:id/episodes/:episodeId/segments/:index/dialogue", dramaRoute(svc, 8<<10, func(c *gin.Context, userID string) (any, error) {
+		index, err := dramaSegmentIndex(c)
+		if err != nil {
+			return nil, err
+		}
+		var req service.DramaDialogueRequest
+		if err := bindDramaJSON(c, &req); err != nil {
+			return nil, err
+		}
+		return svc.UpdateDramaDialogue(c.Request.Context(), userID, c.Param("id"), c.Param("episodeId"), index, req)
+	}))
 	r.POST("/dramas/:id/episodes/:episodeId/segments/:index/reprocess", dramaRoute(svc, 0, func(c *gin.Context, userID string) (any, error) {
 		index, err := dramaSegmentIndex(c)
 		if err != nil {

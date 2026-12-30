@@ -35,7 +35,7 @@ export const VIDEO_CONTINUITY_LABEL: Record<DramaVideoContinuity, { title: strin
     parallel: { title: "并行出片", detail: "每段只按角色与场景参考图独立生成，同集各段一起提交，适合按班次批量出片的渠道" },
 };
 
-export function DramaSoundField({ value, onChange, supported }: { value: DramaSoundMode; onChange: (value: DramaSoundMode) => void; supported?: boolean }) {
+export function DramaSoundField({ value, onChange, supported, localH3 }: { value: DramaSoundMode; onChange: (value: DramaSoundMode) => void; supported?: boolean; localH3?: boolean }) {
     return (
         <label className="drama-field">
             <span>视频声音</span>
@@ -48,7 +48,7 @@ export function DramaSoundField({ value, onChange, supported }: { value: DramaSo
                     { value: "silent", label: "生成静音画面，独立配音" },
                 ]}
             />
-            {supported === false && <small>当前视频模型输出静音画面。</small>}
+            {localH3 ? <small>本机 H3 默认沿用原声。分镜完成后，可在「逐句配音」应用固定对白或静音轨。</small> : supported === false && <small>当前视频模型输出静音画面。</small>}
         </label>
     );
 }

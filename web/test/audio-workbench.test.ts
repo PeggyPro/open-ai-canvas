@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { audioWorkbenchGenerationDurationMs, audioWorkbenchOutput, audioWorkbenchRequest, audioWorkbenchSnapshot, formatAudioWorkbenchGenerationDuration, isSpeechWorkbenchModel } from "../src/pages/workbench/audio-workbench";
+import { audioWorkbenchGenerationDurationMs, audioWorkbenchOutput, audioWorkbenchRequest, audioWorkbenchSnapshot, formatAudioWorkbenchGenerationDuration, indexVoiceOptions, isSpeechWorkbenchModel } from "../src/pages/workbench/audio-workbench";
 import { defaultConfig, type AiConfig } from "../src/stores/use-config-store";
 import type { GenerationTask } from "../src/services/api/task-center";
 
@@ -28,6 +28,42 @@ test("speech model filter excludes transcription and personal channels", () => {
     expect(isSpeechWorkbenchModel(config, "voice::cosyvoice")).toBe(true);
     expect(isSpeechWorkbenchModel(config, "voice::whisper-1")).toBe(false);
     expect(isSpeechWorkbenchModel({ ...config, channels: [{ ...config.channels[0], scope: "user" }] }, "voice::cosyvoice")).toBe(false);
+});
+
+test("IndexTTS 仅列出当前渠道的克隆档案，禁止默认音色并保留其他模型的行为", () => {
+    const catalog = {
+        channelId: "voice",
+        channelName: "VoiceStudio",
+        model: "indextts2",
+        bindings: [],
+        profiles: [
+            { id: "actor", name: "徐牧", kind: "clone", language: "zh" },
+            { id: "draft", name: "草稿", kind: "design", language: "zh" },
+        ],
+    };
+    expect(indexVoiceOptions("voice", catalog)).toEqual([{ value: "actor", label: "徐牧 · actor", displayName: "徐牧" }]);
+    expect(indexVoiceOptions("other", catalog)).toEqual([]);
+    expect(indexVoiceOptions("voice", { ...catalog, model: "other" })).toEqual([]);
+    const index = { ...config, channels: [{ ...config.channels[0], models: ["indextts2"] }], audioVoice: " actor ", audioInstructions: "疑惑" };
+    const model = "voice::indextts2";
+    for (const audioVoice of ["", "  ALLOY ", "default", "echo"]) expect(() => audioWorkbenchRequest({ ...index, audioVoice }, model, "台词")).toThrow("参考人声");
+    expect(audioWorkbenchRequest(index, model, "台词")).toMatchObject({ model: "indextts2", parameters: { audioVoice: "actor", audioInstructions: "疑惑" } });
+    expect(() => audioWorkbenchRequest(index, model, "字".repeat(4097))).toThrow("4096");
+    expect(audioWorkbenchRequest({ ...config, audioVoice: "" }, "voice::cosyvoice", "字".repeat(4097)).parameters?.audioVoice).toBe("alloy");
+});
+
+test("IndexTTS 选中后显示档案名，同名时保留 ID，提交始终使用所选 ID", () => {
+    const profiles = [
+        { id: "voice-a", name: "小满 · 元气女声", kind: "clone", language: "zh" },
+        { id: "voice-b", name: "旁白", kind: "clone", language: "zh" },
+        { id: "voice-c", name: "旁白", kind: "clone", language: "zh" },
+        { id: "draft", name: "小满 · 元气女声", kind: "design", language: "zh" },
+    ];
+    const options = indexVoiceOptions("voice", { channelId: "voice", channelName: "VoiceStudio", model: "indextts2", profiles, bindings: [] });
+    expect(options.map((option) => option.displayName)).toEqual(["小满 · 元气女声", "旁白 · voice-b", "旁白 · voice-c"]);
+    const index = { ...config, channels: [{ ...config.channels[0], models: ["indextts2"] }] };
+    const request = audioWorkbenchRequest({ ...index, audioVoice: options[2].value }, "voice::indextts2", "台词");
+    expect(request.parameters?.audioVoice).toBe("voice-c");
 });
 
 test("audio input validation rejects invalid lengths and speeds", () => {

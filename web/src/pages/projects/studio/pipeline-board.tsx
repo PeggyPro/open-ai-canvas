@@ -23,6 +23,7 @@ import {
 import { aspectRatioValue, mediaBusy } from "../drama-shared";
 import { PipelineReferenceModal, ReferencePool } from "./pipeline-references";
 import { SegmentPrompt, SegmentToolbar } from "./segment-dialog";
+import { SegmentDialogueButton } from "./segment-dialogue";
 import { useStudioSegmentFocus } from "./segment-focus";
 import { promptReady, secondsLabel, segmentState, SegmentVideo } from "./segment-parts";
 import { StoryboardThumbnail } from "./storyboard-thumbnail";
@@ -338,7 +339,10 @@ function PipelineRow({
                     </span>
                     {(shot.dialogue || showAction) && <span className="drama-sheet-dialogue-text">{shot.dialogue || shot.action}</span>}
                 </button>
-                {camera && <small>{camera}</small>}
+                <div className="flex flex-wrap items-center gap-1">
+                    <SegmentDialogueButton compact projectId={projectId} episodeId={episodeId} segment={segment} castById={castById} busy={busy || pending} />
+                    {camera && <small>{camera}</small>}
+                </div>
             </div>
             <div className="drama-sheet-actions">
                 {segment.videoReprocessable ? (

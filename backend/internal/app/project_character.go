@@ -892,6 +892,9 @@ func characterAssetPayload(assetID string, versionID string, name string, defini
 }
 
 func voiceProfileSummary(profile model.VoiceProfile) VoiceProfileSummary {
+	if profile.Provider == voiceStudioProvider {
+		_, profile.VoiceKey = voiceStudioIdentity(profile.VoiceKey)
+	}
 	compatible := []string{}
 	_ = json.Unmarshal([]byte(profile.CompatibleModelsJSON), &compatible)
 	return VoiceProfileSummary{ID: profile.ID, Name: profile.Name, Provider: profile.Provider, VoiceKey: profile.VoiceKey, Language: profile.Language, Timbre: profile.Timbre, SampleResourceID: profile.SampleResourceID, CompatibleModels: compatible, Status: profile.Status}

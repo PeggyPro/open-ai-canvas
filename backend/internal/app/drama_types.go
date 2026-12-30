@@ -802,6 +802,8 @@ type DramaSegmentView struct {
 
 // DramaSegmentRequest 是一段视频请求的预演，与提交时同一函数计算。
 type DramaSegmentRequest struct {
+	DialogueMode            string `json:"dialogueMode,omitempty"`
+	DialogueTrackResourceID string `json:"dialogueTrackResourceId,omitempty"`
 	// Operation 是实际使用的生成模式。续接使用图生视频或协议声明的参考图模式。
 	Operation       string `json:"operation"`
 	Seconds         int    `json:"seconds"`

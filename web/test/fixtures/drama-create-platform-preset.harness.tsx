@@ -21,6 +21,7 @@ for (const [key, value] of Object.entries({
     CustomEvent: dom.CustomEvent,
     MouseEvent: dom.MouseEvent,
     ResizeObserver: dom.ResizeObserver,
+    MutationObserver: dom.MutationObserver,
     getComputedStyle: dom.getComputedStyle.bind(dom),
     IS_REACT_ACT_ENVIRONMENT: true,
 }))
@@ -85,12 +86,16 @@ const draft: DramaDraft = {
 const recommendedPath = "/dramas/settings-presets/recommended";
 const fetched: string[] = [];
 const submitted: CreateDramaInput[] = [];
+let cast: Array<{ id: string; kind: string; name: string; parentId?: string; voiceProfileId?: string; voiceSampleResourceId?: string; voiceInstructions?: string }>;
+let voiceUpdate: unknown;
 let failReading: boolean;
 let host: HTMLDivElement;
 let root: ReturnType<typeof createRoot>;
 let client: InstanceType<typeof QueryClient>;
 
 beforeEach(() => {
+    cast = [];
+    voiceUpdate = undefined;
     failReading = false;
     fetched.length = submitted.length = 0;
     host = document.createElement("div");
@@ -111,6 +116,14 @@ beforeEach(() => {
         if (path === "/skills/recommendations") return respond({ industries: [] });
         if (path === "/dramas/estimate") return respond({ episodes: 1, shots: 12, maxMicrocredits: 10_000_000 });
         if (path === "/dramas/draft-one/draft" && request.method === "get") return respond(draft);
+        if (path === "/dramas/draft-one/cast" && request.method === "get") return respond({ cast });
+        if (path === "/voice-profiles") return respond({ profiles: [{ id: "fixed", name: "新声线", provider: "voicestudio", sampleResourceId: "audio", status: "active" }] });
+        if (path === "/voice-studio/profiles") return respond({ model: "indextts2", profiles: [], bindings: [{ voiceProfileId: "fixed", remoteId: "remote", status: "ready" }] });
+        if (path === "/dramas/draft-one/cast/hero/voice" && request.method === "put") {
+            voiceUpdate = JSON.parse(request.data);
+            cast = [{ ...cast[0], voiceProfileId: "fixed", voiceSampleResourceId: "audio" }, ...cast.slice(1)];
+            return respond({ cast: cast[0], affectedSegments: 0 });
+        }
         if (path === "/dramas" || path === "/dramas/draft-one/draft") {
             submitted.push(JSON.parse(request.data));
             return respond({ project: { id: "draft-one" }, production: {}, episodes: [] });
@@ -162,6 +175,7 @@ async function click(label: string) {
 test("新建显示推荐来源，报价后允许改审阅方式，后台重新读取推荐保留编辑", async () => {
     await openPage();
     expect(host.textContent).toContain(recommended.name);
+    expect(fetched.some((path) => path.endsWith("/cast"))).toBe(false);
     expect(host.querySelector('input[aria-label="预算上限"]')?.getAttribute("value")).toBe("10");
     await click("先看样片");
     const script = Array.from(host.querySelectorAll(".drama-pskill-current")).find((field) => field.textContent?.includes("Zen 调度"));
@@ -180,6 +194,7 @@ test("旧草稿的分镜、预算、单独模型和显式留空技能随提交�
     failReading = true;
     await openPage(true);
     expect(host.textContent).toContain("编辑草稿");
+    expect(host.textContent).not.toContain("角色配音");
     expect(fetched).not.toContain(recommendedPath);
     await click("保存为草稿");
     expect(submitted[0]).toMatchObject({
@@ -187,6 +202,40 @@ test("旧草稿的分镜、预算、单独模型和显式留空技能随提交�
         budgetMicrocredits: draft.budgetMicrocredits,
     });
     expect(submitted[0].settings?.scriptSkill).toBeUndefined();
+});
+
+test("草稿仅展示角色本体配音，换绑只更新当前角色并保留未保存的表单", async () => {
+    const { i18n } = await import("@/i18n");
+    await i18n.changeLanguage("zh-CN");
+    useUserStore.setState({ user: { ...useUserStore.getState().user!, role: "admin" } });
+    cast = [
+        { id: "hero", kind: "character", name: "徐牧", voiceProfileId: "v1", voiceSampleResourceId: "old", voiceInstructions: "温润克制" },
+        { id: "look", kind: "character", name: "军装造型", parentId: "hero", voiceSampleResourceId: "old" },
+        { id: "scene", kind: "scene", name: "屋内" },
+    ];
+    await openPage(true);
+    const name = host.querySelector<HTMLInputElement>('input[placeholder="作品名称"]')!;
+    await act(async () => {
+        Object.getOwnPropertyDescriptor(dom.HTMLInputElement.prototype, "value")!.set!.call(name, "尚未保存的修改");
+        name.dispatchEvent(new dom.Event("input", { bubbles: true }));
+    });
+    await click("角色配音 · 1");
+    expect(document.body.textContent).toContain("温润克制");
+    expect(document.body.textContent).not.toContain("军装造型");
+    expect(document.body.textContent).not.toContain("屋内");
+    expect(document.querySelector('button[aria-label="试听徐牧的音频"]')).not.toBeNull();
+    for (const label of ["声音资产", "绑定给徐牧"]) {
+        const button = [...document.querySelectorAll("button")].find((node) => node.textContent?.trim() === label);
+        expect(button?.disabled).toBe(false);
+        await act(async () => button!.click());
+        await settle();
+        await settle();
+    }
+    expect(voiceUpdate).toEqual({ voiceProfileId: "fixed", restyleSegments: false });
+    expect(document.body.textContent).toContain("新声线");
+    expect(host.querySelector<HTMLInputElement>('input[placeholder="作品名称"]')?.value).toBe("尚未保存的修改");
+    expect(submitted).toHaveLength(0);
+    expect(fetched.some((path) => path.endsWith("/start"))).toBe(false);
 });
 
 test("首次读取推荐失败可以重试，空白入口也显示推荐名称", async () => {

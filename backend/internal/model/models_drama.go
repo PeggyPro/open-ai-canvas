@@ -241,6 +241,8 @@ type DramaSegment struct {
 	ReferenceOrderJSON  string `json:"-" gorm:"type:text"`
 	// AudioCastIDsJSON 为空时按对白自动选择；[] 表示手动关闭全部角色音色。
 	AudioCastIDsJSON string `json:"audioCastIdsJson" gorm:"type:text"`
+	// 逐镜试音和已采用的成品轨分开保存，空值沿用旧版视频模型的声音行为。
+	DialogueJSON string `json:"-" gorm:"type:text"`
 	// VideoStatus 为空表示待生成；TailFrameResourceID 是本段视频最后一帧，作为下一段的参考图，保证段与段衔接。
 	VideoStatus         string    `json:"videoStatus" gorm:"size:16"`
 	VideoResourceID     string    `json:"videoResourceId,omitempty" gorm:"size:36"`

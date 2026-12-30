@@ -5,6 +5,7 @@ import { useTranslation } from "react-i18next";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 
 import { AppModal } from "@/components/ui/product/app-modal";
+import { VoiceLibraryButton } from "@/components/assets/voice-library";
 import { CharacterImageLibrary, CharacterVoiceLibrary, type CanvasMediaTitles } from "@/components/canvas/character-media-library";
 import { characterCoverResourceId, characterInitial, useCharacterCoverSrc } from "@/components/canvas/canvas-character-reference-node";
 import { getResourceAccess, resolveResourceAccessURL, resourceFileUrl, resourceIdFromStorageKey, resourceStorageKey, uploadResourceFile } from "@/services/api/resources";
@@ -288,6 +289,12 @@ function CharacterStudio({ node, assetId, canvasTitles, onUpdated }: { node: Can
                                     </button>
                                 </div>
                             ) : null}
+                            <VoiceLibraryButton
+                                character={name}
+                                currentId={voice?.profile.id}
+                                disabled={Boolean(busyKey) || !detail}
+                                onPick={(profile) => commit("voice", () => bindCharacterVoice(assetId, { voiceProfileId: profile.id, instructions: voice?.instructions }), t("canvasA.characterLibrary.voiceBound"))}
+                            />
                             <CharacterVoiceLibrary currentResourceId={voiceSampleId} busyKey={busyKey} canvasTitles={canvasTitles} onPick={(id, title) => void bindVoice(id, title)} onUpload={(file) => void upload(file, "audio")} />
                         </div>
                     ) : null}

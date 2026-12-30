@@ -89,6 +89,12 @@ func TestShortDramaFeatureGateKeepsSharedLibraries(t *testing.T) {
 				call(route.method, route.path, route.body, "", http.StatusUnauthorized)
 				call(route.method, route.path, route.body, "owner", http.StatusOK)
 			}
+			call(http.MethodGet, "/voice-studio/profiles", "", "", http.StatusUnauthorized)
+			call(http.MethodGet, "/voice-studio/profiles", "", "owner", http.StatusForbidden)
+			for _, route := range []string{"/voice-studio/import", "/voice-studio/publish", "/voice-studio/speech"} {
+				call(http.MethodPost, route, "{}", "", http.StatusUnauthorized)
+				call(http.MethodPost, route, `{"baseUrl":"https://example.invalid"}`, "owner", http.StatusBadRequest)
+			}
 			projectWant := http.StatusForbidden
 			if enabled {
 				projectWant = http.StatusOK

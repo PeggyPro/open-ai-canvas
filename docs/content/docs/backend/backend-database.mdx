@@ -88,6 +88,8 @@ unzip database-backup.zip -d database-backup
 
 `drama_segments.reference_order_json` 保存按设定或资源 ID 排列的关联项。`drama_jobs.auto_retry`、`retry_limit`、`next_retry_at` 保存当前自动重试次数、此轮上限与最早重发时间。并发、附图配额、默认导入模式与确认偏好保存在作品的 `settings_json`。既有分集继续采用原导入方式，新策略默认重试三次。
 
+版本 132 `drama_segment_dialogue` 新增可空的 `drama_segments.dialogue_json`，保存逐镜试音的角色与声音版本、演绎指导、音频资源 ID 和已采用的音轨快照。空值沿用原生成方式。干声和成品轨分别作为 `drama_takes` 的 `dialogue`、`dialogue_track` 版本引用音频资源，以剧情段 ID 为 owner_id。只试听不替换已采用的成品轨，正式应用时才更新视频依赖。
+
 前后端与迁移一起升级。关闭自动迁移的实例运行 `migrate-schema up` 和 `migrate-schema verify`。回退前应待延迟删除及重试队列收尾，并使用匹配的应用版本与数据库备份。
 
 ## 兑换码单账号限兑与能力池（Schema 111）

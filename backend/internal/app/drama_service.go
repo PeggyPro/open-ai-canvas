@@ -1162,6 +1162,9 @@ func (s *Service) dramaPreviewResources(userID, finalID string, rows []model.Dra
 	for _, row := range rows {
 		ids[row.VideoResourceID] = struct{}{}
 		ids[row.TailFrameResourceID] = struct{}{}
+		if d, err := parseSegmentDialogue(row.DialogueJSON); err == nil {
+			ids[d.TrackResourceID] = struct{}{}
+		}
 	}
 	for index, draft := range drafts {
 		if index >= len(rows) || rows[index].SegmentIndex != draft.view.Index {

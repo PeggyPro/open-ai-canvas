@@ -1,6 +1,6 @@
 import { afterAll, afterEach, beforeEach, expect, mock, spyOn, test } from "bun:test";
 import { Window } from "happy-dom";
-import type { DramaEpisodeDetail, DramaModelChoice, DramaSegment, DramaSettings } from "../../src/services/api/drama";
+import type { DramaCast, DramaEpisodeDetail, DramaModelChoice, DramaSegment, DramaSettings, SegmentDialogueChange, SegmentDialogueState } from "../../src/services/api/drama";
 
 const dom = new Window({ url: "http://localhost/projects/p1/e/ep1?segment=0" });
 const globals = new Map<string, PropertyDescriptor | undefined>();
@@ -37,6 +37,8 @@ const { App, ConfigProvider } = await import("antd");
 const api = await import("../../src/services/api/drama");
 const resources = await import("../../src/services/api/resources");
 const { SegmentDialog, ShotEditor } = await import("../../src/pages/projects/studio/segment-dialog");
+const { SegmentDialogueButton } = await import("../../src/pages/projects/studio/segment-dialogue");
+const { StoryboardRules } = await import("../../src/pages/projects/storyboard-rules");
 const { StudioSegmentFocus } = await import("../../src/pages/projects/studio/segment-focus");
 const { Storyboard } = await import("../../src/pages/projects/studio/storyboard");
 const { PipelineBoard } = await import("../../src/pages/projects/studio/pipeline-board");
@@ -192,6 +194,128 @@ afterAll(() => {
 function toolbars() {
     return [...document.querySelectorAll('[aria-label="生成设置"]')];
 }
+
+const dialogueButton = (text: string) => [...document.querySelectorAll<HTMLButtonElement>("button")].find((button) => button.textContent?.includes(text))!;
+test("H3 配音分段仅在点击时生效，尊重模型时长和原有分镜规则", async () => {
+    const save = mock(() => {});
+    const render = async (model: string, values: number[]) => {
+        await act(async () => root.render(<StoryboardRules videoModelKey={model} videoDuration={{ selection: "enum", values, default: values[0] }} onChange={save} episodeSeconds={80} />));
+    };
+    await render("h3-drama", [4, 5]);
+    expect(dialogueButton("H3 配音")).toBeUndefined();
+    await render("h3-action", [6, 8]);
+    expect(dialogueButton("H3 配音")).toBeUndefined();
+    await render("h3-action", [5, 8]);
+    expect(dialogueButton("H3 配音").textContent).toContain("固定 5 秒");
+    await render("h3-action", [4, 5, 8]);
+    expect(save).not.toHaveBeenCalled();
+    await act(async () => dialogueButton("H3 配音").click());
+    expect(save).toHaveBeenCalledWith(expect.objectContaining({ segmentMode: "fixed", segmentSeconds: 4, segmentMinSeconds: 8, segmentMaxSeconds: 15, pacing: "relaxed" }));
+});
+
+const dialogueLine = (position: number) => ({
+    shotId: `s${position}`,
+    position,
+    castId: "actor",
+    voiceProfileId: "voice",
+    voiceName: "徐牧·青年",
+    speaker: "徐牧",
+    text: "我哪来的媳妇？",
+    instruct: "",
+    resourceId: "",
+    durationMs: 0,
+    availableMs: 2000,
+    issue: "",
+});
+
+async function openDialogue() {
+    const actor = { id: "actor", name: "徐牧", kind: "character", voiceProfileId: "voice" } as DramaCast;
+    await act(async () =>
+        root.render(
+            <QueryClientProvider client={client}>
+                <App>
+                    <SegmentDialogueButton projectId="p 1" episodeId="ep/1" segment={detail.segments[0]} castById={new Map([[actor.id, actor]])} busy={false} />
+                </App>
+            </QueryClientProvider>,
+        ),
+    );
+    await act(async () => document.querySelector<HTMLButtonElement>('[aria-label="第 1 段逐句配音"]')!.click());
+    await act(async () => {
+        await Bun.sleep(12);
+    });
+}
+
+test("逐句配音串行使用新版本号，失败后保留已录句和演绎草稿，确认后才更换整段", async () => {
+    const path = "/dramas/p%201/episodes/ep%2F1/segments/0/dialogue";
+    let state: SegmentDialogueState = { segmentId: "seg-0", revision: 4, mode: "fixed", trackResourceId: "old", trackDirty: false, lines: [dialogueLine(0), dialogueLine(1)], canDrive: true, issue: "" };
+    const get = spyOn(http, "get").mockImplementation(async () => state as never);
+    let fail = true;
+    const post = spyOn(http, "post").mockImplementation(async (_url, body) => {
+        const input = body as SegmentDialogueChange;
+        if (input.action === "render") {
+            if (fail && input.shotId === "s1") throw new Error("合成暂时不可用");
+            const lines = state.lines.map((line) => (line.shotId === input.shotId ? { ...line, resourceId: `wav-${line.shotId}`, durationMs: 1600, instruct: input.instruct } : line));
+            state = { ...state, revision: state.revision + 1, trackDirty: true, lines };
+        } else {
+            state = { ...state, revision: state.revision + 1, trackDirty: false, trackResourceId: "new" };
+        }
+        return state as never;
+    });
+    await openDialogue();
+    expect(get.mock.calls[0][0]).toBe(path);
+    expect(dialogueButton("更新本段配音").disabled).toBe(true);
+    const guidance = () => document.querySelector<HTMLInputElement>('[aria-label="镜 2 演绎指导"]')!;
+    await act(async () => {
+        Object.getOwnPropertyDescriptor(dom.HTMLInputElement.prototype, "value")!.set!.call(guidance(), "低声反问");
+        guidance().dispatchEvent(new dom.Event("input", { bubbles: true }));
+    });
+    await act(async () => {
+        const batch = dialogueButton("依次合成待录句");
+        batch.click();
+        batch.click();
+    });
+    await act(async () => {
+        await Bun.sleep(12);
+    });
+    expect(post.mock.calls.map(([url, body]) => [url, body])).toEqual([
+        [path, { action: "render", segmentId: "seg-0", expectedRevision: 4, shotId: "s0", castId: "actor", instruct: "" }],
+        [path, { action: "render", segmentId: "seg-0", expectedRevision: 5, shotId: "s1", castId: "actor", instruct: "低声反问" }],
+    ]);
+    expect(document.body.textContent).toContain("合成暂时不可用");
+    expect(document.body.textContent).toContain("1 / 2 句就绪");
+    expect(guidance().value).toBe("低声反问");
+    fail = false;
+    await act(async () => dialogueButton("依次合成待录句").click());
+    await act(async () => {
+        await Bun.sleep(12);
+    });
+    expect(post.mock.calls[2][1]).toEqual(post.mock.calls[1][1]);
+    expect(dialogueButton("更新本段配音").disabled).toBe(false);
+    expect(state.trackResourceId).toBe("old");
+    await act(async () => dialogueButton("更新本段配音").click());
+    expect(post.mock.calls[3][1]).toEqual({ action: "apply", segmentId: "seg-0", expectedRevision: 6 });
+    expect(state.trackResourceId).toBe("new");
+});
+
+test("超时台词禁止应用，仍允许静音并恢复模型默认声音", async () => {
+    const state: SegmentDialogueState = { segmentId: "seg-0", revision: 1, mode: "native", trackResourceId: "", trackDirty: false, lines: [{ ...dialogueLine(0), resourceId: "wav", durationMs: 2300, issue: "台词过长" }], canDrive: true, issue: "" };
+    spyOn(http, "get").mockResolvedValue(state as never);
+    const post = spyOn(http, "post")
+        .mockResolvedValueOnce({ ...state, revision: 2, mode: "silent" } as never)
+        .mockResolvedValueOnce({ ...state, revision: 3 } as never);
+    await openDialogue();
+    expect(document.body.textContent).toContain("台词过长");
+    expect(dialogueButton("应用本段配音").disabled).toBe(true);
+    await act(async () => dialogueButton("本段静音").click());
+    await act(async () => {
+        await Bun.sleep(12);
+    });
+    await act(async () => dialogueButton("恢复模型默认").click());
+    expect(post.mock.calls.map(([, body]) => body)).toEqual([
+        { action: "silent", segmentId: "seg-0", expectedRevision: 1 },
+        { action: "native", segmentId: "seg-0", expectedRevision: 2 },
+    ]);
+});
 
 test("普通附图用资产名显示，编辑器只对正文里实际出现的编号提示改写", async () => {
     const base = detail.segments[0];

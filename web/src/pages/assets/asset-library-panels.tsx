@@ -4,6 +4,8 @@ import { Button, Drawer, Tag } from "antd";
 import { Box, CheckCheck, Clapperboard, Copy, Download, FileText, FileUp, Link2, Maximize2, Mic, Plus, RotateCcw, ShieldCheck, Trash2, ZoomIn, ZoomOut, type LucideIcon } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { AudioPlayButton, CharacterAssetCover } from "@/components/assets/asset-rich-cover";
+import { VoiceLibraryButton } from "@/components/assets/voice-library";
+import type { VoiceProfile } from "@/services/api/projects";
 import { CachedResourceImage } from "@/components/cached-resource-image";
 import { StatusBadge } from "@/components/ui/base/badges";
 import { useCopyText } from "@/hooks/use-copy-text";
@@ -200,8 +202,9 @@ const CHARACTER_PROFILE_FIELDS: Array<[string, string]> = [
     ["voiceTimbre", "音色气质"],
 ];
 
-/** 素材档案里的角色卡：立绘主视觉 + 声音试听 + 已填写的设定，只读；编辑在画布角色卡里完成。 */
-function CharacterArchive({ asset }: { asset: Extract<LibraryAsset, { kind: "entity" }> }) {
+type BindVoice = (profile: VoiceProfile) => Promise<void>;
+
+function CharacterArchive({ asset, onBindVoice }: { asset: Extract<LibraryAsset, { kind: "entity" }>; onBindVoice?: BindVoice }) {
     const definition = asset.data.definition;
     const aliases = Array.isArray(definition.aliases) ? definition.aliases.filter((item): item is string => typeof item === "string" && Boolean(item.trim())) : [];
     const rows = CHARACTER_PROFILE_FIELDS.map(([key, label]) => [label, typeof definition[key] === "string" ? (definition[key] as string).trim() : ""] as const).filter(([, value]) => value);
@@ -228,7 +231,7 @@ function CharacterArchive({ asset }: { asset: Extract<LibraryAsset, { kind: "ent
             </div>
             <div className="flex items-center gap-3 rounded-[var(--r-lg)] bg-foreground/[.04] px-4 py-3">
                 {voiceAsset ? (
-                    <AudioPlayButton asset={voiceAsset} className="shrink-0" />
+                    <AudioPlayButton key={voiceAsset.data.storageKey} asset={voiceAsset} className="shrink-0" />
                 ) : (
                     <span className="grid size-9 shrink-0 place-items-center rounded-full bg-foreground/[.06] text-foreground/40">
                         <Mic className="size-4" />
@@ -240,6 +243,7 @@ function CharacterArchive({ asset }: { asset: Extract<LibraryAsset, { kind: "ent
                 </span>
                 <span className={`ml-auto shrink-0 text-xs ${asset.data.visualStatus === "ready" ? "text-emerald-600 dark:text-emerald-400" : "text-foreground/45"}`}>{asset.data.visualStatus === "ready" ? "形象就绪" : "形象待完善"}</span>
             </div>
+            {onBindVoice ? <VoiceLibraryButton character={asset.title} onPick={onBindVoice} /> : null}
             {rows.length ? (
                 <dl className="divide-y divide-border/60 border-y border-border/60">
                     {rows.map(([label, value]) => (
@@ -259,12 +263,14 @@ function CharacterArchive({ asset }: { asset: Extract<LibraryAsset, { kind: "ent
 export function AssetDrawer({
     asset,
     onClose,
+    onBindVoice,
     onCopy,
     onDownload,
     ark,
 }: {
     asset: LibraryAsset | null;
     onClose: () => void;
+    onBindVoice?: BindVoice;
     onCopy: (asset: LibraryAsset) => void;
     onDownload: (asset: LibraryAsset) => void;
     /** 方舟素材库已开放时传入：认证进度与提交、管理入口。 */
@@ -296,7 +302,7 @@ export function AssetDrawer({
                             <p>{String(asset.data.definition.prompt || "")}</p>
                         </div>
                     ) : asset.kind === "entity" ? (
-                        <CharacterArchive asset={asset} />
+                        <CharacterArchive asset={asset} onBindVoice={onBindVoice} />
                     ) : (
                         <div className="asset-archive-preview">
                             {asset.kind === "text" ? (

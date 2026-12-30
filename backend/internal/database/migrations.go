@@ -13,7 +13,7 @@ import (
 	"gorm.io/gorm"
 )
 
-const CurrentSchemaVersion int64 = 131
+const CurrentSchemaVersion int64 = 132
 
 const baselineSchemaChecksum = "sha256:open-ai-canvas-schema-v1-20260830"
 const schemaMigrationAppliedAtIndexChecksum = "sha256:schema-migrations-applied-at-index-v2-20260830"
@@ -438,6 +438,7 @@ var schemaMigrations = []migration{
 		}
 		return tx.AutoMigrate(&model.UploadStorageLock{})
 	}},
+	{version: 132, name: "drama_segment_dialogue", checksum: "sha256:drama-segment-dialogue-v132", apply: addColumnsMigration(&model.DramaSegment{}, "DialogueJSON")},
 }
 
 func migratePaymentReconciliationBillImport(tx *gorm.DB) error {

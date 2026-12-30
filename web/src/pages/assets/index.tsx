@@ -42,6 +42,10 @@ import { assetCountMap, assetSearchText, readAssetGridDensity, assetKindIcons, a
 import { ASSET_GRID_DENSITY_KEY, type LibraryAsset } from "./asset-library-format";
 import { selectAssetIds } from "./asset-library-selection";
 import { TeamAssetShareModal } from "@/components/assets/team-asset-share-modal";
+import { VoiceLibraryButton } from "@/components/assets/voice-library";
+import { bindCharacterVoice, getCharacter } from "@/services/api/projects";
+import { resourceStorageKey } from "@/services/api/resources";
+import { assertCurrentUserSession, captureUserSession } from "@/lib/user-scope";
 
 export { ASSET_GRID_DENSITY_KEY, type LibraryAsset, assetKindIcons } from "./asset-library-format";
 
@@ -747,6 +751,7 @@ export default function AssetsPage() {
                                     <Button icon={<Images />} onClick={() => setBatchUploadOpen(true)}>
                                         {t("library.assets.page.uploadImages")}
                                     </Button>
+                                    <VoiceLibraryButton />
                                     {arkEnabled ? (
                                         <Button icon={<ShieldCheck />} onClick={() => navigate("/settings?section=ark-assets")}>
                                             {t("library.assets.page.ark")}
@@ -1207,6 +1212,31 @@ export default function AssetsPage() {
             <AssetDrawer
                 asset={previewAsset}
                 onClose={() => setPreviewAsset(null)}
+                onBindVoice={
+                    !workspaceTeamId && viewMode === "library" && previewAsset?.kind === "entity" && useRemotePage
+                        ? async (profile) => {
+                              const session = captureUserSession();
+                              const previous = await getCharacter(previewAsset.id);
+                              assertCurrentUserSession(session);
+                              if (previous.character.voice?.profile.id === profile.id) return;
+                              const next = await bindCharacterVoice(previewAsset.id, { voiceProfileId: profile.id, instructions: previous.character.voice?.instructions });
+                              const card = next.character;
+                              const voice = card.voice?.profile;
+                              setPreviewAsset((asset) =>
+                                  asset?.id === previewAsset.id && asset.kind === "entity"
+                                      ? {
+                                            ...asset,
+                                            data: { ...asset.data, version: card.version, voiceStatus: card.voiceStatus, voiceName: voice?.name, voiceSampleStorageKey: voice?.sampleResourceId ? resourceStorageKey(voice.sampleResourceId) : undefined },
+                                        }
+                                      : asset,
+                              );
+                              queryClient.setQueryData(["character-studio", previewAsset.id], next);
+                              void queryClient.invalidateQueries({ queryKey: ["characters"] });
+                              await invalidateAssetLibrary();
+                              message.success(t("canvasA.characterLibrary.voiceBound"));
+                          }
+                        : undefined
+                }
                 onCopy={copyAssetText}
                 onDownload={downloadImage}
                 ark={

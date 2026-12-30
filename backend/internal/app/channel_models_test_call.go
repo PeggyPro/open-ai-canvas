@@ -75,6 +75,11 @@ func (s *Service) TestAdminChannelModel(ctx context.Context, actor *model.User, 
 	}
 	var videoSeconds int
 	switch capability {
+	case "audio":
+		if localIndexTTS(input.Config) && strings.EqualFold(strings.TrimSpace(channel.Name), "VoiceStudio") {
+			// 只用 VoiceStudio 随附的演示档案测试，避免自动选用用户的私人音色。
+			input.Config.AudioVoice, input.Config.AudioFormat = "demo0001", "wav"
+		}
 	case "image":
 		imageProfile := profile.Image
 		input.ImageCapability = imageProfile

@@ -1,6 +1,7 @@
-import { normalizeAudioFormatValue, normalizeAudioSpeedValue, normalizeAudioVoiceValue } from "@/lib/audio-generation";
+import { normalizeAudioFormatValue, normalizeAudioSpeedValue, normalizeAudioVoiceValue, openAIAudioVoiceOptions } from "@/lib/audio-generation";
 import { resourceFileUrl, resourceIdFromStorageKey, resolveResourceAccessURL } from "@/services/api/resources";
 import type { GenerationTask } from "@/services/api/task-center";
+import type { VoiceStudioCatalog } from "@/services/api/voice-studio";
 import type { CreateWorkbenchTaskInput } from "@/services/api/workbench";
 import { logicalModelIDForConfig, modelOptionName, resolveModelChannel, type AiConfig } from "@/stores/use-config-store";
 
@@ -11,13 +12,32 @@ export function isSpeechWorkbenchModel(config: AiConfig, model: string) {
     return channel?.scope === "system" || Boolean(logicalModelIDForConfig({ ...config, model }));
 }
 
+export function audioWorkbenchTextLimit(model: string) {
+    return modelOptionName(model) === "indextts2" ? 4096 : 32000;
+}
+
+export function indexVoiceOptions(channelId: string, catalog?: VoiceStudioCatalog) {
+    if (catalog?.model !== "indextts2" || catalog.channelId !== channelId) return [];
+    const clones = catalog.profiles.filter((profile) => profile.kind === "clone");
+    const nameCounts = new Map<string, number>();
+    for (const { name } of clones) nameCounts.set(name, (nameCounts.get(name) ?? 0) + 1);
+    return clones.map(({ id, name }) => {
+        const label = name ? `${name} · ${id}` : id;
+        return { value: id, label, displayName: name && nameCounts.get(name) === 1 ? name : label };
+    });
+}
+
 export function audioWorkbenchRequest(config: AiConfig, model: string, prompt: string): CreateWorkbenchTaskInput {
     const text = prompt.trim();
     if (!text) throw new Error("请填写朗读文本");
-    if (Array.from(text).length > 32000) throw new Error("朗读文本不能超过 32000 字");
+    const limit = audioWorkbenchTextLimit(model);
+    if (Array.from(text).length > limit) throw new Error(`朗读文本不能超过 ${limit} 字`);
     if (!model || !isSpeechWorkbenchModel(config, model)) throw new Error("请选择系统目录中的语音合成模型");
     const voice = config.audioVoice.trim();
     const instructions = config.audioInstructions.trim();
+    if (modelOptionName(model) === "indextts2" && (!voice || voice.toLowerCase() === "default" || openAIAudioVoiceOptions.some((option) => option.value === voice.toLowerCase()))) {
+        throw new Error("IndexTTS 需要参考人声，请填写 VoiceStudio 克隆音色的名称或 ID");
+    }
     if (Array.from(voice).length > 256) throw new Error("音色名称或 ID 不能超过 256 字");
     if (Array.from(instructions).length > 4000) throw new Error("朗读指令不能超过 4000 字");
     const speed = Number(config.audioSpeed);

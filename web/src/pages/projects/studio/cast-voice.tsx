@@ -2,17 +2,21 @@ import { useEffect, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { App, Button, Checkbox, Modal, Progress, Select } from "antd";
 import { Mic, MicOff, Pause, Play, Square, Upload, X } from "lucide-react";
+import { useTranslation } from "react-i18next";
 
+import { VoiceLibraryButton } from "@/components/assets/voice-library";
 import { ModelPicker } from "@/components/model-picker";
 import { useVoiceRecording } from "@/hooks/use-voice-recording";
 import { clearDramaCastVoice, setDramaCastVoice, type DramaCast } from "@/services/api/drama";
 import { listVoiceProfiles } from "@/services/api/projects";
+import { voiceProfilesKey } from "@/services/api/voice-studio";
+import { workspaceTeamId } from "@/lib/workspace-routes";
 import { runBackendGenerationTask } from "@/services/api/generation-task";
 import { getResourceAccess, resolveResourceAccessURL, resourceIdFromStorageKey, resourceStorageKey, uploadResourceFile } from "@/services/api/resources";
 import { uploadMediaFile } from "@/services/file-storage";
 import { useConfigStore } from "@/stores/use-config-store";
+import { useUserStore } from "@/stores/use-user-store";
 
-const VOICE_PROFILES_KEY = ["voice-profiles"] as const;
 const MAX_SAMPLE_BYTES = 20 * 1024 * 1024;
 const MAX_RECORD_SECONDS = 30;
 const AUDIO_ACCEPT = "audio/mpeg,audio/mp3,audio/wav,audio/x-wav,audio/mp4,audio/x-m4a,audio/aac,audio/flac,audio/ogg,audio/webm,.mp3,.wav,.m4a,.aac,.flac,.ogg,.opus,.webm";
@@ -120,7 +124,10 @@ export function CastVoiceField({ projectId, cast, restyle, voiceInstructions, on
     const [audioModel, setAudioModel] = useState(aiConfig.audioModel);
     const queryClient = useQueryClient();
     const fileRef = useRef<HTMLInputElement>(null);
-    const profilesQuery = useQuery({ queryKey: VOICE_PROFILES_KEY, queryFn: listVoiceProfiles, staleTime: 60_000 });
+    const { t } = useTranslation();
+    const userId = useUserStore((state) => state.user?.id || "");
+    const canManageStudio = useUserStore((state) => state.user?.role === "admin") && !workspaceTeamId;
+    const profilesQuery = useQuery({ queryKey: voiceProfilesKey(userId), queryFn: ({ signal }) => listVoiceProfiles(signal), enabled: Boolean(userId), staleTime: 60_000 });
     // 只有带样本音频的声音能随视频请求发送；只有音色名的内置声音不列出。
     const profiles = (profilesQuery.data?.profiles || []).filter((profile) => profile.status === "active" && profile.sampleResourceId);
     const current = profiles.find((profile) => profile.id === cast.voiceProfileId);
@@ -128,7 +135,7 @@ export function CastVoiceField({ projectId, cast, restyle, voiceInstructions, on
     const player = useSamplePlayer(sampleId);
     const done = (result: { affectedSegments: number }, text: string) => {
         message.success(result.affectedSegments ? `${text}；${result.affectedSegments} 个剧情段的视频需重新生成` : text);
-        void queryClient.invalidateQueries({ queryKey: VOICE_PROFILES_KEY });
+        void queryClient.invalidateQueries({ queryKey: voiceProfilesKey(userId) });
         onChanged();
     };
     const bind = useMutation({
@@ -194,7 +201,7 @@ export function CastVoiceField({ projectId, cast, restyle, voiceInstructions, on
                             className="min-w-0 flex-1"
                             value={current?.id ?? null}
                             placeholder={profilesQuery.isLoading ? "正在读取声音库…" : profiles.length ? "从声音库选择" : "声音库里还没有样本"}
-                            options={profiles.map((profile) => ({ value: profile.id, label: profile.name }))}
+                            options={profiles.map((profile) => ({ value: profile.id, label: profile.provider === "voicestudio" ? `${profile.name} · VoiceStudio` : profile.name }))}
                             disabled={busy || !profiles.length}
                             showSearch
                             optionFilterProp="label"
@@ -220,6 +227,8 @@ export function CastVoiceField({ projectId, cast, restyle, voiceInstructions, on
                             录制
                         </Button>
                     </div>
+                    <VoiceLibraryButton size="small" disabled={busy} character={cast.name} currentId={cast.voiceProfileId} onPick={(profile) => bind.mutate({ voiceProfileId: profile.id })} />
+                    {canManageStudio && <p className="text-xs leading-5 text-muted-foreground">{t("library.voices.castHint")}</p>}
                     <Button block size="small" type="dashed" loading={generate.isPending} disabled={busy} onClick={() => generate.mutate()}>
                         根据声线生成并绑定
                     </Button>

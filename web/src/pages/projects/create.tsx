@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type DragEvent } from "react";
+import { lazy, Suspense, useEffect, useMemo, useRef, useState, type DragEvent } from "react";
 import { useMutation, useQuery } from "@tanstack/react-query";
 import { App, Button, Input, InputNumber, Select } from "antd";
 import { AlertTriangle, ArrowLeft, BookOpenText, ClipboardPaste, FileUp, Cpu, Play } from "lucide-react";
@@ -50,6 +50,7 @@ import { ChapterPickList } from "./chapter-pick-list";
 import "./drama.css";
 
 const MAX_FILE_BYTES = 40 * 1024 * 1024;
+const DraftCastVoices = lazy(() => import("./draft-cast-voices"));
 
 /** 从画布“交给短剧自动制作”带来的预填内容；canvasId 是创建后要关联的原画布（已关联项目的画布不带）。 */
 type DramaCreatePrefill = { name?: string; sourceFormat?: DramaSourceFormat; text: string; canvasId?: string };
@@ -523,6 +524,11 @@ function DramaCreateForm({ draft, recommendation }: { draft: DramaDraft; recomme
                         <div className="drama-section-title">
                             <h2>制作路线</h2>
                             {recommendation && <span>起始方案：{recommendation.name}（平台推荐）</span>}
+                            {draftId && (
+                                <Suspense fallback={null}>
+                                    <DraftCastVoices projectId={draftId} />
+                                </Suspense>
+                            )}
                         </div>
                         <div className="drama-review-modes" role="group" aria-label="选择制作路线">
                             {PRODUCTION_ROUTES.map((route) => (
@@ -653,6 +659,7 @@ function DramaCreateForm({ draft, recommendation }: { draft: DramaDraft; recomme
                             episodeSeconds={episodeSeconds}
                             maxVideoSeconds={videoOption?.maxVideoSeconds}
                             videoDuration={videoOption?.videoDuration}
+                            videoModelKey={videoOption?.choice.modelKey}
                             videoModelLabel={resolvedModels?.video?.label}
                         />
                     </section>
@@ -700,7 +707,7 @@ function DramaCreateForm({ draft, recommendation }: { draft: DramaDraft; recomme
                         </div>
                         <div>
                             <WorldNotesField value={worldNotes} onChange={setWorldNotes} />
-                            <DramaSoundField value={soundMode} onChange={setSoundMode} supported={videoOption?.generateAudio} />
+                            <DramaSoundField value={soundMode} onChange={setSoundMode} supported={videoOption?.generateAudio} localH3={videoOption?.choice.modelKey === "h3-action"} />
                             <div className="drama-option-label">段落衔接</div>
                             <div className="drama-media-modes" role="radiogroup" aria-label="段落衔接">
                                 {(Object.keys(VIDEO_CONTINUITY_LABEL) as DramaVideoContinuity[]).map((mode) => (
@@ -760,7 +767,7 @@ function DramaCreateForm({ draft, recommendation }: { draft: DramaDraft; recomme
                                     当前视频模型{videoResolutionProblem}，实际按模型默认{videoOption?.defaultVideoResolution ? ` ${formatVideoResolutionLabel(videoOption.defaultVideoResolution)}` : ""}出片。
                                 </p>
                             ) : null}
-                            {videoOption?.generateAudio === false ? <p className="drama-cfg-note">当前视频模型不同步生成声音，剧情段视频没有对白与音效。</p> : null}
+                            {videoOption?.generateAudio === false && videoOption.choice.modelKey !== "h3-action" ? <p className="drama-cfg-note">当前视频模型不同步生成声音，剧情段视频没有对白与音效。</p> : null}
                         </section>
                         <div className="drama-field">
                             <div className="drama-field-label">

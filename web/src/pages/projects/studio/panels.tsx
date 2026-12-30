@@ -1004,6 +1004,7 @@ export const SettingsPanel = memo(function SettingsPanel({
                                         onEpisodeSecondsChange={setEpisodeSeconds}
                                         maxVideoSeconds={videoOption?.maxVideoSeconds}
                                         videoDuration={videoOption?.videoDuration}
+                                        videoModelKey={videoOption?.choice.modelKey}
                                         videoModelLabel={settings.models.video?.label}
                                         bare
                                     />
@@ -1012,7 +1013,7 @@ export const SettingsPanel = memo(function SettingsPanel({
                                     <SettingsTitle title="对白、声音与世界观" detail="约束改编台词口径、视频音频生成方式以及全剧时代背景" />
                                     <div className="drama-cfg-pair">
                                         <NovelDialogueField value={settings.novelDialogueMode} onChange={(novelDialogueMode) => setSettings({ novelDialogueMode })} />
-                                        <DramaSoundField value={settings.soundMode || "as_written"} supported={videoOption?.generateAudio} onChange={(soundMode) => setSettings({ soundMode })} />
+                                        <DramaSoundField value={settings.soundMode || "as_written"} supported={videoOption?.generateAudio} localH3={videoOption?.choice.modelKey === "h3-action"} onChange={(soundMode) => setSettings({ soundMode })} />
                                     </div>
                                     <WorldNotesField value={settings.worldNotes || ""} extracted={production.extractedWorld} onChange={setWorldNotes} />
                                 </section>
@@ -1051,7 +1052,7 @@ export const SettingsPanel = memo(function SettingsPanel({
                                             当前视频模型{videoResolutionProblem}，实际按模型默认{videoOption?.defaultVideoResolution ? ` ${formatVideoResolutionLabel(videoOption.defaultVideoResolution)}` : ""}出片。
                                         </p>
                                     ) : null}
-                                    {videoOption?.generateAudio === false ? <p className="drama-cfg-note">当前视频模型不同步生成声音，剧情段视频没有对白与音效。</p> : null}
+                                    {videoOption?.generateAudio === false && videoOption.choice.modelKey !== "h3-action" ? <p className="drama-cfg-note">当前视频模型不同步生成声音，剧情段视频没有对白与音效。</p> : null}
                                 </section>
                                 <section className="drama-cfg-card">
                                     <SettingsTitle title="文字步骤" detail="每一步可以单独设置思考意图、文本模型和写作技能；思考等级按实际使用模型的能力归一化，对之后执行的步骤生效" icon={<ScrollText className="size-4" />} />

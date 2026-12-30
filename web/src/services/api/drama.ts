@@ -485,6 +485,9 @@ export type DramaSegmentRequest = {
     promptMaxChars?: number;
     /** 视频模型同步生成对白与音效；false 时本段视频没有声音。 */
     generateAudio: boolean;
+    /** 本机 H3 的成品轨与参考样音独立。缺省沿用原模型的声音策略。 */
+    dialogueMode?: "native" | "fixed" | "silent";
+    dialogueTrackResourceId?: string;
     firstFrameResourceId?: string;
     firstFramePending: boolean;
     tailFrameAsReference?: boolean;
@@ -505,6 +508,34 @@ export type DramaSegmentRequest = {
     modelMaxAudios?: number;
 };
 export type DramaSegmentAudioReference = { castId: string; name: string; label?: string; resourceId: string; sent: boolean; note?: string };
+
+export type SegmentDialogueLine = {
+    shotId: string;
+    position: number;
+    speaker: string;
+    castId: string;
+    voiceProfileId: string;
+    voiceName: string;
+    text: string;
+    instruct: string;
+    resourceId: string;
+    durationMs: number;
+    availableMs: number;
+    issue: string;
+};
+
+export type SegmentDialogueState = {
+    segmentId: string;
+    revision: number;
+    mode: "native" | "fixed" | "silent";
+    lines: SegmentDialogueLine[];
+    trackResourceId: string;
+    trackDirty: boolean;
+    canDrive: boolean;
+    issue: string;
+};
+
+export type SegmentDialogueChange = { segmentId: string; expectedRevision: number } & ({ action: "render"; shotId: string; castId: string; instruct: string } | { action: "apply" | "native" | "silent" });
 
 export type DramaCastKind = "character" | "prop" | "scene";
 
@@ -892,6 +923,18 @@ export function regenerateDramaCast(projectId: string, castId: string, restyleSe
 /** 重新处理已生成但后处理失败的段视频：重放原任务结果，不重新生成、不扣费。 */
 export function reprocessDramaSegmentVideo(projectId: string, episodeId: string, segmentIndex: number) {
     return http.post<{ reprocessing: boolean }>(`${base(projectId)}/episodes/${encodeURIComponent(episodeId)}/segments/${segmentIndex}/reprocess`);
+}
+
+function dialoguePath(projectId: string, episodeId: string, segmentIndex: number) {
+    return `${base(projectId)}/episodes/${encodeURIComponent(episodeId)}/segments/${segmentIndex}/dialogue`;
+}
+
+export function getSegmentDialogue(projectId: string, episodeId: string, segmentIndex: number, signal?: AbortSignal) {
+    return http.get<SegmentDialogueState>(dialoguePath(projectId, episodeId, segmentIndex), { signal });
+}
+
+export function updateSegmentDialogue(projectId: string, episodeId: string, segmentIndex: number, input: SegmentDialogueChange) {
+    return http.post<SegmentDialogueState>(dialoguePath(projectId, episodeId, segmentIndex), input, { timeout: 330_000 });
 }
 
 /** 按剧情段生成视频；段会按顺序提交，第 2 段起等上一段最后一帧。可同时换视频模型。 */

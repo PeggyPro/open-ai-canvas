@@ -144,6 +144,14 @@ func runProtocolAdapterTaskWithPolicy(ctx context.Context, input canvasGeneratio
 		if err := plan.compile(request, &spec, input.VideoCapability); err != nil {
 			return nil, providerExecutionPhaseError{Phase: "preparation", Err: err}
 		}
+		if err := attachDialogueTrack(input, &spec); err != nil {
+			return nil, providerExecutionPhaseError{Phase: "preparation", Err: err}
+		}
+		if input.Mode == "audio" {
+			if err := prepareIndexTTSSpeech(input.Config, spec.Body); err != nil {
+				return nil, providerExecutionPhaseError{Phase: "preparation", Err: err}
+			}
+		}
 		if err := validateMediaTransportRequest(spec, input); err != nil {
 			return nil, providerExecutionPhaseError{Phase: "preparation", Err: err}
 		}

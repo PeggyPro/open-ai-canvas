@@ -16,6 +16,7 @@ import (
 )
 
 type canvasGenerationInput struct {
+	dialogueWAV      string
 	Mode             string                 `json:"mode"`
 	Prompt           string                 `json:"prompt"`
 	Config           providerConfig         `json:"config"`
@@ -332,6 +333,9 @@ func (s *Service) prepareCanvasGenerationReferences(ctx context.Context, userID 
 		}
 	}
 	if resumedProviderRequestID(ctx) == "" && !finalizingDraft {
+		if err := s.prepareDialogueTrack(userID, input); err != nil {
+			return err
+		}
 		if err := validateReferenceTransportProtocol(ctx, *input); err != nil {
 			return err
 		}
@@ -404,6 +408,9 @@ type providerMediaHydrationPolicy struct {
 }
 
 func providerMediaHydrationPolicyFor(ctx context.Context, input canvasGenerationInput) providerMediaHydrationPolicy {
+	if input.dialogueWAV != "" && isLocalH3Adapter(input.Config.BaseURL) {
+		return providerMediaHydrationPolicy{forceBase64: true}
+	}
 	policy := providerMediaHydrationPolicy{preferURL: providerPrefersMediaURLs(input.Config.InterfaceType, input)}
 	switch strings.TrimSpace(input.Config.InterfaceType) {
 	case string(model.ChannelInterfaceNewAPIVideo), string(model.ChannelInterfaceNewAPIChannel1), string(model.ChannelInterfaceNewAPIChannel2), string(model.ChannelInterfaceVolcengineArkVideo), string(model.ChannelInterfaceVolcengineArkSeedance25), string(model.ChannelInterfaceVolcengineArkAgentPlanVideo), string(model.ChannelInterfaceMiniMaxVideo):

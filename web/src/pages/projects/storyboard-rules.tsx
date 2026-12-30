@@ -1,6 +1,7 @@
 import { memo, useEffect, useRef, useState } from "react";
-import { Dropdown, Input, InputNumber, Slider, type InputRef } from "antd";
+import { Button, Dropdown, Input, InputNumber, Slider, type InputRef } from "antd";
 import { registerAgentDraftNumber } from "@/lib/agent-page-controls";
+import { videoDurationOptions } from "@/lib/model-capabilities";
 import { ChevronDown, Film, TriangleAlert } from "lucide-react";
 
 import {
@@ -221,6 +222,7 @@ export const StoryboardRules = memo(function StoryboardRules({
     onEpisodeSecondsChange,
     maxVideoSeconds,
     videoDuration,
+    videoModelKey,
     videoModelLabel,
     bare,
 }: {
@@ -230,6 +232,7 @@ export const StoryboardRules = memo(function StoryboardRules({
     onEpisodeSecondsChange?: (seconds: number) => void;
     maxVideoSeconds?: number;
     videoDuration?: DramaModelOption["videoDuration"];
+    videoModelKey?: string;
     videoModelLabel?: string;
     bare?: boolean;
 }) {
@@ -261,6 +264,7 @@ export const StoryboardRules = memo(function StoryboardRules({
         />
     );
     const limits = segmentLimits(rules, maxVideoSeconds, videoDuration);
+    const h3Seconds = videoModelKey === "h3-action" ? [4, 5].find((seconds) => (!maxVideoSeconds || seconds <= maxVideoSeconds) && (!videoDuration || videoDurationOptions({ duration: videoDuration }).includes(seconds))) : undefined;
     const target = limits.targetSeconds;
     const modelName = videoModelLabel || "视频模型";
     // 用户填的秒数超过模型单次上限时按上限执行，明确告诉用户而不是静默改值。
@@ -304,6 +308,14 @@ export const StoryboardRules = memo(function StoryboardRules({
                         </>
                     ) : null}
                     <span className="drama-sbrules-hint">{SEGMENT_MODES.find((item) => item.value === rules.segmentMode)?.detail}</span>
+                    {h3Seconds && (
+                        <div className="flex basis-full flex-wrap items-center gap-2">
+                            <Button size="small" disabled={rules.segmentMode === "fixed" && rules.segmentSeconds === h3Seconds} onClick={() => set({ segmentMode: "fixed", segmentSeconds: h3Seconds })}>
+                                H3 配音 · 固定 {h3Seconds} 秒
+                            </Button>
+                            <span className="drama-sbrules-hint">只调整分段时长。分镜完成后，可在「逐句配音」应用声音。{h3Seconds === 5 && "5 秒请求的外部对白最长 4.46 秒。"}</span>
+                        </div>
+                    )}
                 </div>
             </div>
             <div className="drama-sbrules-row">

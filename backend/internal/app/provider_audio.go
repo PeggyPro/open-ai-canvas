@@ -7,8 +7,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"time"
 
@@ -16,6 +18,35 @@ import (
 )
 
 const asyncAudioPollInterval = 2500 * time.Millisecond
+
+func localIndexTTS(cfg providerConfig) bool {
+	if cfg.Model != voiceStudioEngine || cfg.InterfaceType != string(model.ChannelInterfaceOpenAIAudio) {
+		return false
+	}
+	u, err := url.Parse(cfg.BaseURL)
+	return err == nil && (net.ParseIP(u.Hostname()).IsLoopback() || strings.EqualFold(u.Hostname(), "localhost"))
+}
+
+// VoiceStudio 的 IndexTTS 用 description 接收文字情绪，OpenAI 内置音色没有克隆所需的参考音。
+func prepareIndexTTSSpeech(cfg providerConfig, payload any) error {
+	if !localIndexTTS(cfg) {
+		return nil
+	}
+	body, ok := payload.(map[string]any)
+	if !ok || body["model"] != voiceStudioEngine {
+		return errors.New("IndexTTS 语音请求格式不匹配")
+	}
+	voice, _ := body["voice"].(string)
+	key := strings.ToLower(strings.TrimSpace(voice))
+	if key == "" || key == "default" || slices.Contains(builtinVoiceNames, key) {
+		return errors.New("IndexTTS 需要在 VoiceStudio 中保存过的克隆音色名称或 ID")
+	}
+	if guidance, _ := body["instructions"].(string); strings.TrimSpace(guidance) != "" {
+		body["description"] = strings.TrimSpace(guidance)
+	}
+	delete(body, "instructions")
+	return nil
+}
 
 func runAudioTask(ctx context.Context, input canvasGenerationInput) (map[string]interface{}, error) {
 	if _, ok := declarativeProtocolAdapterForContext(ctx, input.Config.InterfaceType); ok {
@@ -44,6 +75,9 @@ func runAudioTask(ctx context.Context, input canvasGenerationInput) (map[string]
 	}
 	if input.Config.AudioInstructions != "" {
 		body["instructions"] = input.Config.AudioInstructions
+	}
+	if err := prepareIndexTTSSpeech(input.Config, body); err != nil {
+		return nil, err
 	}
 	if input.Config.InterfaceType == string(model.ChannelInterfaceAsyncAudio) {
 		return runAsyncAudioTask(ctx, input, body, format)
